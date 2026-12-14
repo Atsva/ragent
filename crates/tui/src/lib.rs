@@ -43,6 +43,7 @@ struct App {
     log: Vec<String>,
     transcript: Vec<String>,
     clear: bool,
+    visible_from: usize,
 }
 impl App {
     fn refresh(&mut self) {
@@ -182,12 +183,14 @@ impl App {
             "/help" => self.log.push(HELP.into()),
             "/history" => {
                 self.clear = true;
-                self.log.clone_from(&self.transcript);
-                self.transcript.clear();
+                self.transcript.append(&mut self.log);
+                self.log = std::mem::take(&mut self.transcript);
             }
             "/clear" => self.clear = true,
             "/new" => {
                 self.history.clear();
+                self.log.clear();
+                self.visible_from = 0;
                 self.transcript.clear();
                 self.index = 0;
                 self.log.push("New session".into());
@@ -272,6 +275,7 @@ impl App {
 #[derive(Default)]
 struct Screen {
     row: u16,
+    reflow: bool,
 }
 
 impl Screen {
@@ -306,6 +310,55 @@ fn paint(out: &mut impl Write, style: Style, text: &str) -> io::Result<()> {
     queue!(out, style::SetAttribute(style::Attribute::Reset))
 }
 
+fn separated(msg: &str) -> bool {
+    msg.starts_with("❯ ") || msg.starts_with("● ") || msg == HELP
+}
+
+// Reconstruct only the visible tail. Replaying the entire session here would
+// append duplicate history to native scrollback on every resize.
+fn repaint_tail(
+    out: &mut impl Write,
+    messages: &[String],
+    width: usize,
+    mut budget: usize,
+    mint: Style,
+) -> io::Result<()> {
+    let mut tail = Vec::new();
+    'messages: for msg in messages.iter().rev() {
+        let style = if msg.starts_with("❯ ") || msg.starts_with("ragent ") {
+            mint
+        } else {
+            Style::default()
+        };
+        for line in msg.split('\n').rev() {
+            if budget == 0 {
+                break 'messages;
+            }
+            let mut editor = Editor::default();
+            editor.set(line.into());
+            let (mut rows, x, _) = editor.layout(width);
+            if x == 0 && rows.len() > 1 && rows.last().unwrap().is_empty() {
+                rows.pop();
+            }
+            if rows.len() > budget {
+                tail.push((style, rows[rows.len() - budget..].concat()));
+                break 'messages;
+            }
+            budget -= rows.len();
+            tail.push((style, line.to_owned()));
+        }
+        if separated(msg) && budget > 0 {
+            tail.push((Style::default(), String::new()));
+            budget -= 1;
+        }
+    }
+    for (style, line) in tail.into_iter().rev() {
+        paint(out, style, &line)?;
+        write!(out, "\r\n")?;
+    }
+    Ok(())
+}
+
 fn draw(t: &mut Screen, a: &mut App, mint: Style) -> io::Result<()> {
     let size = terminal::size()?;
     let mut frame = Vec::new();
@@ -323,37 +376,11 @@ fn render(
     out: &mut impl Write,
 ) -> io::Result<()> {
     let width = usize::from(cols);
-    let height = usize::from(rows.min(11));
+    let screen_rows = usize::from(rows);
+    let height = screen_rows.min(11);
     if width < 6 || height < 4 {
         return Ok(());
     }
-    queue!(out, terminal::BeginSynchronizedUpdate, cursor::Hide)?;
-    if a.clear {
-        queue!(
-            out,
-            terminal::Clear(terminal::ClearType::All),
-            cursor::MoveTo(0, 0)
-        )?;
-        t.row = 0;
-        a.clear = false;
-    } else {
-        t.erase(out)?;
-    }
-    for msg in a.log.drain(..) {
-        if msg.starts_with("❯ ") || msg.starts_with("● ") || msg == HELP {
-            write!(out, "\r\n")?;
-        }
-        let style = if msg.starts_with("❯ ") || msg.starts_with("ragent ") {
-            mint
-        } else {
-            Style::default()
-        };
-        paint(out, style, &msg.replace('\n', "\r\n"))?;
-        write!(out, "\r\n")?;
-        a.transcript.push(msg);
-    }
-    // Never let a live row wrap into another row during a remote resize.
-    queue!(out, terminal::DisableLineWrap)?;
     let area = Rect::new(0, 0, cols, height as u16);
     let (rows, x, y) = a.edit.layout(width - 2);
     let dim = Style::default().dim();
@@ -431,6 +458,45 @@ fn render(
         });
     }
 
+    queue!(out, terminal::BeginSynchronizedUpdate, cursor::Hide)?;
+    if a.clear || t.reflow {
+        queue!(
+            out,
+            terminal::Clear(terminal::ClearType::All),
+            cursor::MoveTo(0, 0)
+        )?;
+        t.row = 0;
+        if a.clear {
+            a.visible_from = a.transcript.len();
+            a.clear = false;
+        } else {
+            repaint_tail(
+                out,
+                &a.transcript[a.visible_from..],
+                width,
+                screen_rows - lines.len(),
+                mint,
+            )?;
+        }
+        t.reflow = false;
+    } else {
+        t.erase(out)?;
+    }
+    for msg in a.log.drain(..) {
+        if separated(&msg) {
+            write!(out, "\r\n")?;
+        }
+        let style = if msg.starts_with("❯ ") || msg.starts_with("ragent ") {
+            mint
+        } else {
+            Style::default()
+        };
+        paint(out, style, &msg.replace('\n', "\r\n"))?;
+        write!(out, "\r\n")?;
+        a.transcript.push(msg);
+    }
+    // Never let a live row wrap into another row during a remote resize.
+    queue!(out, terminal::DisableLineWrap)?;
     for (i, line) in lines.iter().enumerate() {
         if i > 0 {
             write!(out, "\r\n")?;
@@ -509,15 +575,28 @@ pub fn run() -> io::Result<()> {
     let _restore = Restore;
     execute!(stdout(), EnableBracketedPaste)?;
     let mut t = Screen::default();
+    let mut resize_deadline: Option<Instant> = None;
     loop {
         if a.start.is_some() && a.reply() == REPLY {
             a.stop(false);
         }
-        draw(&mut t, &mut a, mint)?;
-        if a.start.is_some() && !event::poll(Duration::from_millis(35))? {
-            continue;
+        // Keep consuming input during a drag, but never paint with stale row offsets.
+        if let Some(deadline) = resize_deadline {
+            if !event::poll(deadline.saturating_duration_since(Instant::now()))? {
+                resize_deadline = None;
+                t.reflow = true;
+                continue;
+            }
+        } else {
+            draw(&mut t, &mut a, mint)?;
+            if a.start.is_some() && !event::poll(Duration::from_millis(35))? {
+                continue;
+            }
         }
         match event::read()? {
+            Event::Resize(_, _) => {
+                resize_deadline = Some(Instant::now() + Duration::from_millis(120))
+            }
             Event::Key(k) if k.kind != KeyEventKind::Release => {
                 if a.key(k) {
                     break;
@@ -618,5 +697,54 @@ mod resize_tests {
         let text = frame(&mut t, &mut a, (90, 20));
         assert!(text.contains("❯ first") && text.contains("● ") && text.contains("draft"));
         assert_eq!(a.transcript.len(), 2);
+    }
+}
+
+#[cfg(test)]
+mod reflow_tests {
+    use super::*;
+    fn redraw(t: &mut Screen, a: &mut App) -> String {
+        t.reflow = true;
+        let mut buf = Vec::new();
+        render(t, a, Style::default(), (60, 18), &mut buf).unwrap();
+        String::from_utf8(buf).unwrap()
+    }
+    #[test]
+    fn reflow_keeps_stream_and_draft_without_replaying_old_history() {
+        let mut a = App::default();
+        let mut t = Screen::default();
+        a.transcript.push("oldest".into());
+        a.transcript
+            .extend((0..30).map(|i| format!("❯ message {i}")));
+        a.edit.insert("pending");
+        a.submit();
+        a.edit.insert("草稿");
+        for _ in 0..3 {
+            let output = redraw(&mut t, &mut a);
+            assert!(!output.contains("oldest"));
+            assert_eq!(output.matches("❯ pending").count(), 1);
+            assert_eq!(output.matches("Working").count(), 1);
+            assert_eq!(output.matches("草稿").count(), 1);
+            assert_eq!(output.matches("─".repeat(60).as_str()).count(), 2);
+            assert_eq!(a.transcript.len(), 32);
+        }
+        a.stop(true);
+        let output = redraw(&mut t, &mut a);
+        assert_eq!(output.matches("Interrupted").count(), 1);
+        assert!(!output.contains("Working"));
+    }
+    #[test]
+    fn clear_stays_clear_until_explicit_history() {
+        let mut a = App::default();
+        let mut t = Screen::default();
+        a.transcript.push("hidden".into());
+        a.edit.insert("/clear");
+        a.submit();
+        assert!(!redraw(&mut t, &mut a).contains("hidden"));
+        assert!(!redraw(&mut t, &mut a).contains("hidden"));
+        a.edit.insert("/history");
+        a.submit();
+        assert!(redraw(&mut t, &mut a).contains("hidden"));
+        assert_eq!(a.transcript, ["hidden"]);
     }
 }

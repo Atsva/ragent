@@ -19,6 +19,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+const UNKNOWN_COMMAND: &str = "Unknown command · /help";
 const HELP: &str = "Enter send · Ctrl+J newline · Esc stop · Ctrl+D exit\n↑↓ history · Ctrl+R search · Tab complete · @ files\nCtrl+A/E home/end · Ctrl+U/K erase · Ctrl+W delete word";
 fn clean(s: &str) -> String {
     s.replace("\r\n", "\n")
@@ -217,7 +218,7 @@ impl App {
                 self.index = 0;
                 self.log.push("New session".into());
             }
-            _ if s.starts_with('/') => self.log.push("Unknown command · /help".into()),
+            _ if s.starts_with('/') => self.log.push(UNKNOWN_COMMAND.into()),
             _ => {
                 self.log.push(format!("❯ {s}"));
                 if let Some(chat) = &mut self.chat {
@@ -337,7 +338,7 @@ fn paint(out: &mut impl Write, style: Style, text: &str) -> io::Result<()> {
 }
 
 fn separated(msg: &str) -> bool {
-    msg.starts_with("❯ ") || msg.starts_with("● ") || msg == HELP
+    msg.starts_with("❯ ") || msg.starts_with("● ") || matches!(msg, HELP | UNKNOWN_COMMAND)
 }
 
 // Reconstruct only the visible tail. Replaying the entire session here would
@@ -690,6 +691,27 @@ mod tests {
 #[cfg(test)]
 mod resize_tests {
     use super::*;
+    #[test]
+    fn consecutive_command_errors_keep_spacing_after_replay_and_resize() {
+        let mut t = Screen::default();
+        let mut a = App::default();
+        a.log.push("● previous reply".into());
+        for _ in 0..3 {
+            a.edit.insert("/invalid");
+            a.submit();
+        }
+        let initial = frame(&mut t, &mut a, (80, 24));
+        a.edit.insert("/history");
+        a.submit();
+        let replay = frame(&mut t, &mut a, (80, 24));
+        t.reflow = true;
+        let resized = frame(&mut t, &mut a, (60, 20));
+        for output in [initial, replay, resized] {
+            let output = output.replace("\x1b[0m", "");
+            assert_eq!(output.matches("\r\n\r\nUnknown command · /help").count(), 3);
+        }
+    }
+
     fn frame(screen: &mut Screen, app: &mut App, size: (u16, u16)) -> String {
         let mut bytes = Vec::new();
         render(screen, app, Style::default(), size, &mut bytes).unwrap();

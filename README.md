@@ -62,3 +62,5 @@ cargo run --locked
 提交前执行 `sh scripts/check.sh`。参见[架构](docs/architecture.md)和[开发约定](AGENTS.md)。
 
 连续缩放时画面会暂停刷新，停止约 120 毫秒后自动重绘当前会话的可见部分。此操作会替换屏幕上的旧画面，包括仍可见的 Shell 输出。输入与回复计时继续，完整记录可用 `/history` 查看。
+
+输入未知命令时，提示与上一条消息之间保留一个空行。

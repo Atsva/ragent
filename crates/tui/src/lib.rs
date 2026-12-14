@@ -1,4 +1,5 @@
 mod editor;
+mod markdown;
 use crossterm::{cursor, queue, style, terminal};
 use crossterm::{
     event::{
@@ -301,6 +302,7 @@ impl App {
 // ordinary terminal lines, so scrollback can reflow without our old width.
 #[derive(Default)]
 struct Screen {
+    stream: markdown::Stream,
     row: u16,
     reflow: bool,
 }
@@ -326,9 +328,22 @@ fn paint(out: &mut impl Write, style: Style, text: &str) -> io::Result<()> {
     if style.add_modifier.contains(Modifier::BOLD) {
         queue!(out, style::SetAttribute(style::Attribute::Bold))?;
     }
+    if style.add_modifier.contains(Modifier::ITALIC) {
+        queue!(out, style::SetAttribute(style::Attribute::Italic))?;
+    }
+    if style.add_modifier.contains(Modifier::UNDERLINED) {
+        queue!(out, style::SetAttribute(style::Attribute::Underlined))?;
+    }
     if let Some(color) = style.fg {
         let color = match color {
-            Color::Rgb(r, g, b) => style::Color::Rgb { r, g, b },
+            Color::Rgb(r, g, b)
+                if env::var("COLORTERM").is_ok_and(|v| v == "truecolor" || v == "24bit") =>
+            {
+                style::Color::Rgb { r, g, b }
+            }
+            Color::Rgb(r, g, b) => {
+                style::Color::AnsiValue(16 + 36 * (r / 43) + 6 * (g / 43) + b / 43)
+            }
             _ => style::Color::Cyan,
         };
         queue!(out, style::SetForegroundColor(color))?;
@@ -341,47 +356,98 @@ fn separated(msg: &str) -> bool {
     msg.starts_with("❯ ") || msg.starts_with("● ") || matches!(msg, HELP | UNKNOWN_COMMAND)
 }
 
-// Reconstruct only the visible tail. Replaying the entire session here would
-// append duplicate history to native scrollback on every resize.
+fn message_lines(msg: &str, mint: Style) -> Vec<Line<'static>> {
+    if let Some(body) = msg.strip_prefix("● ") {
+        let mut stream = markdown::Stream::default();
+        stream.finish(body, mint);
+        return stream.lines;
+    }
+    let style = if msg.starts_with("❯ ") || msg.starts_with("ragent ") {
+        mint
+    } else if matches!(msg, HELP | UNKNOWN_COMMAND | "New session") {
+        Style::default().dim()
+    } else {
+        Style::default()
+    };
+    msg.split('\n')
+        .map(|s| Line::styled(s.to_owned(), style))
+        .collect()
+}
+
+fn write_line(out: &mut impl Write, line: &Line) -> io::Result<()> {
+    for span in &line.spans {
+        paint(out, line.style.patch(span.style), &span.content)?;
+    }
+    write!(out, "\r\n")
+}
+
+fn wrap(line: &Line, width: usize) -> Vec<Line<'static>> {
+    use unicode_segmentation::UnicodeSegmentation;
+    use unicode_width::UnicodeWidthStr;
+    let mut rows = vec![Line::default()];
+    let mut x = 0;
+    for span in &line.spans {
+        let mut part = String::new();
+        let style = line.style.patch(span.style);
+        for g in span.content.graphemes(true) {
+            if x + g.width() > width {
+                if !part.is_empty() {
+                    rows.last_mut()
+                        .unwrap()
+                        .spans
+                        .push(Span::styled(std::mem::take(&mut part), style));
+                }
+                rows.push(Line::default());
+                x = 0;
+            }
+            part.push_str(g);
+            x += g.width();
+        }
+        if !part.is_empty() {
+            rows.last_mut()
+                .unwrap()
+                .spans
+                .push(Span::styled(part, style));
+        }
+    }
+    rows
+}
+
 fn repaint_tail(
     out: &mut impl Write,
     messages: &[String],
+    live: &[Line<'static>],
     width: usize,
     mut budget: usize,
     mint: Style,
 ) -> io::Result<()> {
-    let mut tail = Vec::new();
-    'messages: for msg in messages.iter().rev() {
-        let style = if msg.starts_with("❯ ") || msg.starts_with("ragent ") {
-            mint
-        } else {
-            Style::default()
-        };
-        for line in msg.split('\n').rev() {
-            if budget == 0 {
-                break 'messages;
-            }
-            let mut editor = Editor::default();
-            editor.set(line.into());
-            let (mut rows, x, _) = editor.layout(width);
-            if x == 0 && rows.len() > 1 && rows.last().unwrap().is_empty() {
-                rows.pop();
-            }
-            if rows.len() > budget {
-                tail.push((style, rows[rows.len() - budget..].concat()));
-                break 'messages;
-            }
-            budget -= rows.len();
-            tail.push((style, line.to_owned()));
+    let mut tail = vec![];
+    let history = messages.iter().rev().flat_map(|msg| {
+        let mut lines = message_lines(msg, mint);
+        if separated(msg) {
+            lines.insert(0, Line::default());
         }
-        if separated(msg) && budget > 0 {
-            tail.push((Style::default(), String::new()));
-            budget -= 1;
+        lines.into_iter().rev()
+    });
+    let live_lines = live
+        .iter()
+        .rev()
+        .cloned()
+        .chain((!live.is_empty()).then(Line::default));
+    for line in live_lines.chain(history) {
+        if budget == 0 {
+            break;
         }
+        let rows = wrap(&line, width);
+        if rows.len() > budget {
+            tail.extend(rows.into_iter().rev().take(budget));
+            break;
+        }
+        budget -= rows.len();
+        tail.push(line);
     }
-    for (style, line) in tail.into_iter().rev() {
-        paint(out, style, &line)?;
-        write!(out, "\r\n")?;
+    for line in tail.iter().rev() {
+        write_line(out, line)?;
     }
     Ok(())
 }
@@ -412,20 +478,31 @@ fn render(
     let (rows, x, y) = a.edit.layout(width - 2);
     let dim = Style::default().dim();
     let mut lines = Vec::<Line>::new();
+    // During a resize the previous turn may end and another begin before a draw.
+    if a.clear || a.log.iter().any(|m| m == "New session") {
+        t.stream = markdown::Stream::default();
+    }
+    let mut completed = a
+        .log
+        .iter()
+        .any(|m| m.starts_with("● "))
+        .then(|| std::mem::take(&mut t.stream));
+    let printed = t.stream.lines.len();
     if let Some(start) = a.start {
-        let mut reply = Editor::default();
-        reply.set(format!("● {}", a.partial));
-        let (parts, _, _) = reply.layout(width);
-        if height >= 7 {
+        t.stream.advance(&a.partial, mint);
+        if height >= 7 && t.stream.lines.is_empty() {
             lines.push(Line::default());
         }
-        let n = height.saturating_sub(5 + lines.len()).min(3);
+        let preview = wrap(&t.stream.preview(&a.partial, mint), width);
+        let n = height.saturating_sub(5 + lines.len());
         lines.extend(
-            parts
-                .iter()
-                .skip(parts.len().saturating_sub(n))
-                .cloned()
-                .map(Line::from),
+            preview
+                .into_iter()
+                .rev()
+                .take(n)
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev(),
         );
         if height >= 5 {
             let spinner = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
@@ -503,6 +580,9 @@ fn render(
             repaint_tail(
                 out,
                 &a.transcript[a.visible_from..],
+                completed
+                    .as_ref()
+                    .map_or(&t.stream.lines[..printed], |s| s.lines.as_slice()),
                 width,
                 screen_rows - lines.len(),
                 mint,
@@ -512,18 +592,35 @@ fn render(
     } else {
         t.erase(out)?;
     }
+
     for msg in a.log.drain(..) {
-        if separated(&msg) {
+        if let Some(body) = msg.strip_prefix("● ") {
+            let mut stream = completed.take().unwrap_or_default();
+            let emitted = stream.lines.len();
+            stream.finish(body, mint);
+            if emitted == 0 {
+                write!(out, "\r\n")?;
+            }
+            for line in &stream.lines[emitted..] {
+                write_line(out, line)?;
+            }
+        } else {
+            if separated(&msg) {
+                write!(out, "\r\n")?;
+            }
+            for line in message_lines(&msg, mint) {
+                write_line(out, &line)?;
+            }
+        }
+        a.transcript.push(msg);
+    }
+    if t.stream.lines.len() > printed {
+        if printed == 0 {
             write!(out, "\r\n")?;
         }
-        let style = if msg.starts_with("❯ ") || msg.starts_with("ragent ") {
-            mint
-        } else {
-            Style::default()
-        };
-        paint(out, style, &msg.replace('\n', "\r\n"))?;
-        write!(out, "\r\n")?;
-        a.transcript.push(msg);
+        for line in &t.stream.lines[printed..] {
+            write_line(out, line)?;
+        }
     }
     // Never let a live row wrap into another row during a remote resize.
     queue!(out, terminal::DisableLineWrap)?;
@@ -707,9 +804,34 @@ mod resize_tests {
         t.reflow = true;
         let resized = frame(&mut t, &mut a, (60, 20));
         for output in [initial, replay, resized] {
-            let output = output.replace("\x1b[0m", "");
+            let output = output.replace("\x1b[0m", "").replace("\x1b[2m", "");
             assert_eq!(output.matches("\r\n\r\nUnknown command · /help").count(), 3);
         }
+    }
+
+    #[test]
+    fn completed_lines_are_committed_once_and_replayed_from_raw_text() {
+        let mut t = Screen::default();
+        let mut a = App::default();
+        a.edit.insert("question");
+        a.submit();
+        a.partial = "**opening**\n".into();
+        let first = frame(&mut t, &mut a, (80, 24));
+        assert_eq!(first.matches("opening").count(), 1);
+        a.partial.push_str("repeat\nrepeat\nend");
+        let second = frame(&mut t, &mut a, (80, 24));
+        assert!(!second.contains("opening"));
+        assert_eq!(second.matches("repeat").count(), 2);
+        a.stop(false);
+        let last = frame(&mut t, &mut a, (80, 24));
+        assert!(!last.contains("opening") && !last.contains("repeat"));
+        assert!(a.transcript[1].contains("**opening**"));
+        a.edit.insert("/history");
+        a.submit();
+        let replay = frame(&mut t, &mut a, (80, 24));
+        assert_eq!(replay.matches("opening").count(), 1);
+        assert_eq!(replay.matches("repeat").count(), 2);
+        assert!(!replay.contains("**"));
     }
 
     fn frame(screen: &mut Screen, app: &mut App, size: (u16, u16)) -> String {

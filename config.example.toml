@@ -3,6 +3,7 @@ model = "deepseek/deepseek-chat"
 [providers.deepseek]
 protocol = "openai"
 base_url = "https://api.deepseek.com/v1"
+# To use a literal key, replace the next line with api_key = "your-key".
 api_key_env = "DEEPSEEK_API_KEY"
 include_usage = true
 

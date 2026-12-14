@@ -31,7 +31,8 @@ cargo run --locked
 ```
 
 - `model` 采用 `服务别名/模型ID`。临时覆盖可用 `cargo run -- --model openai/gpt-4.1-mini`，示例配置会读取 OPENAI_API_KEY。
-- `base_url` 是 API 根路径，程序追加 `/chat/completions`。仅支持 HTTPS 或本机回环 HTTP。确认目标可信后再配置密钥。无需鉴权时可省略 `api_key_env`。
+- `base_url` 是 API 根路径，程序追加 `/chat/completions`。仅支持 HTTPS 或本机回环 HTTP。确认目标可信后再配置密钥。无需鉴权时可同时省略两个密钥字段。
+- 每个服务商只能选一种方式。用 `api_key_env = "MY_API_KEY"` 引用已导出的环境变量，或将该行替换为 `api_key = "你的密钥"`。程序自动添加 Bearer 前缀，不读取 config.env。直接存储时建议先执行 `chmod 600 ~/.ragent/config.toml`，不要提交或分享含密钥的文件。
 - `include_usage` 默认开启，底栏显示服务端返回的本轮输入和输出 token 数。若接口不接受 stream_options，设为 false。未返回用量时不显示估算值。
 - `cargo run -- --mock` 强制离线。配置错误或缺少指定密钥时启动会报错。
 - 发送消息会把本轮输入和之前成功完成的问答发往所选服务，可能产生费用。中断会断开本地请求，服务端可能已开始计费。失败或取消的轮次只留在界面记录中。

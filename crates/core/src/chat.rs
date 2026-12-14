@@ -104,6 +104,14 @@ impl Provider {
                 "Request failed. Check endpoint and network"
             }
         })?;
+        if response.status() == reqwest::StatusCode::UNAUTHORIZED {
+            return Err(if api.key.is_some() {
+                "HTTP 401 Unauthorized · Key sent. Check provider, key and access permissions"
+            } else {
+                "HTTP 401 Unauthorized · No key sent. Set api_key or api_key_env"
+            }
+            .into());
+        }
         if !response.status().is_success() {
             return Err(format!("HTTP {}", response.status()));
         }

@@ -1,0 +1,17 @@
+model = "deepseek/deepseek-chat"
+
+[providers.deepseek]
+protocol = "openai"
+base_url = "https://api.deepseek.com/v1"
+api_key_env = "DEEPSEEK_API_KEY"
+include_usage = true
+
+[providers.openai]
+protocol = "openai"
+base_url = "https://api.openai.com/v1"
+api_key_env = "OPENAI_API_KEY"
+
+[providers.local]
+protocol = "openai"
+base_url = "http://127.0.0.1:11434/v1"
+include_usage = false

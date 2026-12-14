@@ -53,3 +53,4 @@ fn completion_allows_another_turn() {
     assert_eq!(state.handle(Command::Finish), None);
     assert_eq!(state.handle(Command::Start), Some(Event::Started));
 }
+pub mod chat;

@@ -6,3 +6,6 @@ publish.workspace = true
 
 [dependencies]
 ragent-tui.workspace = true
+ragent-core.workspace = true
+toml = "0.9"
+serde = {version="1",features=["derive"]}

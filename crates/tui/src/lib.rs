@@ -9,6 +9,7 @@ use crossterm::{
     terminal::{disable_raw_mode, enable_raw_mode},
 };
 use editor::Editor;
+use ragent_core::chat::{Chat, Update};
 use ragent_core::{Command, State};
 use ratatui::prelude::{Color, Line, Modifier, Rect, Span, Style};
 use std::io::Write;
@@ -19,7 +20,6 @@ use std::{
 };
 
 const HELP: &str = "Enter send · Ctrl+J newline · Esc stop · Ctrl+D exit\n↑↓ history · Ctrl+R search · Tab complete · @ files\nCtrl+A/E home/end · Ctrl+U/K erase · Ctrl+W delete word";
-const REPLY: &str = "This is a simulated reply. Try typing your next message while I stream, or press Esc to interrupt.\n你好，输入中文也可以。";
 fn clean(s: &str) -> String {
     s.replace("\r\n", "\n")
         .replace('\r', "\n")
@@ -31,6 +31,10 @@ fn clean(s: &str) -> String {
 
 #[derive(Default)]
 struct App {
+    chat: Option<Chat>,
+    model: String,
+    partial: String,
+    usage: String,
     edit: Editor,
     state: State,
     start: Option<Instant>,
@@ -137,14 +141,25 @@ impl App {
         self.edit
             .set(self.history.get(self.index).unwrap_or(&self.draft).clone());
     }
-    fn reply(&self) -> String {
-        REPLY
-            .chars()
-            .take(
-                self.start
-                    .map_or(0, |t| (t.elapsed().as_millis() / 35) as usize),
-            )
-            .collect()
+    fn tick(&mut self) {
+        for _ in 0..128 {
+            match self.chat.as_mut().and_then(Chat::poll) {
+                Some(Update::Text(delta)) => self.partial.push_str(&clean(&delta)),
+                Some(Update::Done(usage)) => {
+                    self.usage = usage
+                        .map(|u| format!(" · {} in / {} out", u.prompt_tokens, u.completion_tokens))
+                        .unwrap_or_default();
+                    self.stop(false);
+                    break;
+                }
+                Some(Update::Error(error)) => {
+                    self.partial.push_str(&format!(" ✗ {}", clean(&error)));
+                    self.stop(false);
+                    break;
+                }
+                None => break,
+            }
+        }
     }
     fn stop(&mut self, cancel: bool) {
         if self
@@ -158,9 +173,12 @@ impl App {
         {
             self.log.push(format!(
                 "● {}{}",
-                self.reply(),
+                std::mem::take(&mut self.partial),
                 if cancel { " ■ Interrupted" } else { "" }
             ));
+            if let Some(chat) = &mut self.chat {
+                chat.cancel();
+            }
             self.start = None;
         }
     }
@@ -188,6 +206,10 @@ impl App {
             }
             "/clear" => self.clear = true,
             "/new" => {
+                if let Some(chat) = &mut self.chat {
+                    chat.reset();
+                }
+                self.usage.clear();
                 self.history.clear();
                 self.log.clear();
                 self.visible_from = 0;
@@ -198,6 +220,10 @@ impl App {
             _ if s.starts_with('/') => self.log.push("Unknown command · /help".into()),
             _ => {
                 self.log.push(format!("❯ {s}"));
+                if let Some(chat) = &mut self.chat {
+                    chat.start(s.clone());
+                }
+                self.usage.clear();
                 self.history.push(s);
                 self.index += 1;
                 self.state.handle(Command::Start);
@@ -387,7 +413,7 @@ fn render(
     let mut lines = Vec::<Line>::new();
     if let Some(start) = a.start {
         let mut reply = Editor::default();
-        reply.set(format!("● {}", a.reply()));
+        reply.set(format!("● {}", a.partial));
         let (parts, _, _) = reply.layout(width);
         if height >= 7 {
             lines.push(Line::default());
@@ -439,11 +465,14 @@ fn render(
     let hint = if a.search {
         "History · Esc close"
     } else if a.start.is_some() {
-        "mock · draft only"
+        "draft only"
     } else {
-        "mock · / commands · ? help"
+        "/ commands · ? help"
     };
-    lines.push(Line::styled(hint, dim));
+    lines.push(Line::styled(
+        format!("{}{} · {hint}", a.model, a.usage),
+        dim,
+    ));
     for (i, item) in a
         .menu
         .iter()
@@ -537,11 +566,15 @@ impl Drop for Restore {
     }
 }
 
-pub fn run() -> io::Result<()> {
+pub fn run(model: String, chat: Chat) -> io::Result<()> {
     if !io::stdin().is_terminal() || !stdout().is_terminal() {
         return Err(io::Error::other("ragent requires an interactive terminal"));
     }
-    let mut a = App::default();
+    let mut a = App {
+        model,
+        chat: Some(chat),
+        ..App::default()
+    };
     let branch = std::process::Command::new("git")
         .args(["branch", "--show-current"])
         .output()
@@ -577,9 +610,7 @@ pub fn run() -> io::Result<()> {
     let mut t = Screen::default();
     let mut resize_deadline: Option<Instant> = None;
     loop {
-        if a.start.is_some() && a.reply() == REPLY {
-            a.stop(false);
-        }
+        a.tick();
         // Keep consuming input during a drag, but never paint with stale row offsets.
         if let Some(deadline) = resize_deadline {
             if !event::poll(deadline.saturating_duration_since(Instant::now()))? {

@@ -1,6 +1,6 @@
 # ragent
 
-极简的 Rust 终端 Agent。当前版本提供可交互的 Inline TUI，使用固定模拟回复演示流式输出。无需密钥，不向模型发送输入，也不执行工具。
+极简的 Rust 终端 Agent。支持 OpenAI 兼容的 Chat Completions 流式多轮对话。没有配置文件时使用离线模拟回复。当前版本不执行工具。
 
 ## 运行
 
@@ -12,6 +12,30 @@ cargo run --locked -p ragent
 ```
 
 输入一条消息，按 Enter。回复生成期间可以编辑下一条消息。按 Esc 中断，草稿会保留，再按 Enter 发送。空输入时按 Ctrl+D 退出。
+
+## 接入模型
+
+在运行 ragent 的机器上执行以下命令。通过 SSH 使用时，配置文件和环境变量都在远端。复制命令会保留已有配置。
+
+```sh
+mkdir -p ~/.ragent
+cp -n config.example.toml ~/.ragent/config.toml
+```
+
+编辑 `~/.ragent/config.toml`。示例默认选择 DeepSeek，也提供 OpenAI 和本机服务配置。模型 ID 请按服务商当前提供的名称填写。以 Bash 为例，密钥可在本次会话中隐藏输入。
+
+```bash
+read -rsp 'DeepSeek API key: ' DEEPSEEK_API_KEY && export DEEPSEEK_API_KEY
+echo
+cargo run --locked
+```
+
+- `model` 采用 `服务别名/模型ID`。临时覆盖可用 `cargo run -- --model openai/gpt-4.1-mini`，示例配置会读取 OPENAI_API_KEY。
+- `base_url` 是 API 根路径，程序追加 `/chat/completions`。仅支持 HTTPS 或本机回环 HTTP。确认目标可信后再配置密钥。无需鉴权时可省略 `api_key_env`。
+- `include_usage` 默认开启，底栏显示服务端返回的本轮输入和输出 token 数。若接口不接受 stream_options，设为 false。未返回用量时不显示估算值。
+- `cargo run -- --mock` 强制离线。配置错误或缺少指定密钥时启动会报错。
+- 发送消息会把本轮输入和之前成功完成的问答发往所选服务，可能产生费用。中断会断开本地请求，服务端可能已开始计费。失败或取消的轮次只留在界面记录中。
+- `/clear` 只清屏，`/new` 清空模型上下文。目前没有自动压缩，长对话可能超过模型限制。退出后记录不保存。
 
 ## 操作
 

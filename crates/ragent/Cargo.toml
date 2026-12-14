@@ -5,5 +5,4 @@ edition.workspace = true
 publish.workspace = true
 
 [dependencies]
-ragent-core.workspace = true
 ragent-tui.workspace = true

@@ -6,3 +6,7 @@ publish.workspace = true
 
 [dependencies]
 ragent-core.workspace = true
+ratatui = "0.30"
+crossterm = "0.29"
+unicode-width = "0.2"
+unicode-segmentation = "1"

@@ -11,12 +11,14 @@ pub enum State {
 pub enum Command {
     Start,
     Cancel,
+    Finish,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Event {
     Started,
     Cancelled,
+    Finished,
 }
 
 impl State {
@@ -25,6 +27,7 @@ impl State {
         let (next, event) = match (*self, command) {
             (Self::Idle, Command::Start) => (Self::Generating, Event::Started),
             (Self::Generating, Command::Cancel) => (Self::Idle, Event::Cancelled),
+            (Self::Generating, Command::Finish) => (Self::Idle, Event::Finished),
             _ => return None,
         };
         *self = next;
@@ -40,4 +43,13 @@ fn one_active_turn_at_a_time() {
     assert_eq!(state.handle(Command::Start), None);
     assert_eq!(state.handle(Command::Cancel), Some(Event::Cancelled));
     assert_eq!(state, State::Idle);
+}
+
+#[test]
+fn completion_allows_another_turn() {
+    let mut state = State::default();
+    state.handle(Command::Start);
+    assert_eq!(state.handle(Command::Finish), Some(Event::Finished));
+    assert_eq!(state.handle(Command::Finish), None);
+    assert_eq!(state.handle(Command::Start), Some(Event::Started));
 }

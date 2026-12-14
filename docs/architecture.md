@@ -1,5 +1,7 @@
 # 架构
 
+当前实现截至 M2.5。后续设计见 [内核决策](decisions.md) 和 [M3.1 验收计划](milestones/m3.1.md)。
+
 ## 终端交互
 
 ragent 启动 ragent-tui。ragent-core 保存单轮状态，处理 Start、Cancel 和 Finish，忽略重复启动和空闲时的终止命令。状态机不依赖终端。

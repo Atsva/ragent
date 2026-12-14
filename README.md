@@ -72,3 +72,7 @@ cargo run --locked
 生成期间，已完成的行会进入终端滚动历史，可直接向上翻阅。未完成的代码行在换行或回复结束时着色。输入内容不会被解析为 Markdown。跨行强调、表格等复杂排版暂未支持。
 
 中文正文中，粗体末尾为右括号等常见标点、后面紧接汉字时，也会识别成对的双星号。
+
+## 开发文档
+
+[当前架构](docs/architecture.md) · [设计决策](docs/decisions.md) · [开发流程](CONTRIBUTING.md) · [M3.1 验收计划](docs/milestones/m3.1.md)

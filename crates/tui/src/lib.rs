@@ -1,4 +1,5 @@
 mod editor;
+use crossterm::{cursor, queue, style, terminal};
 use crossterm::{
     event::{
         self, DisableBracketedPaste, EnableBracketedPaste, Event, KeyCode::*, KeyEventKind,
@@ -9,14 +10,14 @@ use crossterm::{
 };
 use editor::Editor;
 use ragent_core::{Command, State};
-use ratatui::{TerminalOptions, Viewport, prelude::*, widgets::Paragraph};
+use ratatui::prelude::{Color, Line, Modifier, Rect, Span, Style};
+use std::io::Write;
 use std::{
     env,
     io::{self, IsTerminal, stdout},
     time::{Duration, Instant},
 };
 
-type Screen = Terminal<CrosstermBackend<io::Stdout>>;
 const HELP: &str = "Enter send · Ctrl+J newline · Esc stop · Ctrl+D exit\n↑↓ history · Ctrl+R search · Tab complete · @ files\nCtrl+A/E home/end · Ctrl+U/K erase · Ctrl+W delete word";
 const REPLY: &str = "This is a simulated reply. Try typing your next message while I stream, or press Esc to interrupt.\n你好，输入中文也可以。";
 fn clean(s: &str) -> String {
@@ -40,6 +41,7 @@ struct App {
     selected: usize,
     search: bool,
     log: Vec<String>,
+    transcript: Vec<String>,
     clear: bool,
 }
 impl App {
@@ -56,7 +58,7 @@ impl App {
                 .cloned()
                 .collect()
         } else if s.starts_with('/') {
-            ["/help", "/new", "/clear", "/exit"]
+            ["/help", "/new", "/history", "/clear", "/exit"]
                 .into_iter()
                 .filter(|c| c.starts_with(s))
                 .map(String::from)
@@ -178,9 +180,15 @@ impl App {
         match s.trim() {
             "/exit" => return true,
             "/help" => self.log.push(HELP.into()),
+            "/history" => {
+                self.clear = true;
+                self.log.clone_from(&self.transcript);
+                self.transcript.clear();
+            }
             "/clear" => self.clear = true,
             "/new" => {
                 self.history.clear();
+                self.transcript.clear();
                 self.index = 0;
                 self.log.push("New session".into());
             }
@@ -259,140 +267,206 @@ impl App {
     }
 }
 
+// Only the live editor uses relative cursor movement. Completed messages are
+// ordinary terminal lines, so scrollback can reflow without our old width.
+#[derive(Default)]
+struct Screen {
+    row: u16,
+}
+
+impl Screen {
+    fn erase(&mut self, out: &mut impl Write) -> io::Result<()> {
+        if self.row > 0 {
+            queue!(out, cursor::MoveUp(self.row))?;
+        }
+        self.row = 0;
+        queue!(
+            out,
+            cursor::MoveToColumn(0),
+            terminal::Clear(terminal::ClearType::FromCursorDown)
+        )
+    }
+}
+
+fn paint(out: &mut impl Write, style: Style, text: &str) -> io::Result<()> {
+    if style.add_modifier.contains(Modifier::DIM) {
+        queue!(out, style::SetAttribute(style::Attribute::Dim))?;
+    }
+    if style.add_modifier.contains(Modifier::BOLD) {
+        queue!(out, style::SetAttribute(style::Attribute::Bold))?;
+    }
+    if let Some(color) = style.fg {
+        let color = match color {
+            Color::Rgb(r, g, b) => style::Color::Rgb { r, g, b },
+            _ => style::Color::Cyan,
+        };
+        queue!(out, style::SetForegroundColor(color))?;
+    }
+    write!(out, "{text}")?;
+    queue!(out, style::SetAttribute(style::Attribute::Reset))
+}
+
 fn draw(t: &mut Screen, a: &mut App, mint: Style) -> io::Result<()> {
-    t.autoresize()?;
-    let w = t.size()?.width;
+    let size = terminal::size()?;
+    let mut frame = Vec::new();
+    render(t, a, mint, size, &mut frame)?;
+    let mut out = stdout().lock();
+    out.write_all(&frame)?;
+    out.flush()
+}
+
+fn render(
+    t: &mut Screen,
+    a: &mut App,
+    mint: Style,
+    (cols, rows): (u16, u16),
+    out: &mut impl Write,
+) -> io::Result<()> {
+    let width = usize::from(cols);
+    let height = usize::from(rows.min(11));
+    if width < 6 || height < 4 {
+        return Ok(());
+    }
+    queue!(out, terminal::BeginSynchronizedUpdate, cursor::Hide)?;
     if a.clear {
-        execute!(
-            stdout(),
-            crossterm::terminal::Clear(crossterm::terminal::ClearType::All),
-            crossterm::cursor::MoveTo(0, 0)
+        queue!(
+            out,
+            terminal::Clear(terminal::ClearType::All),
+            cursor::MoveTo(0, 0)
         )?;
-        *t = screen()?;
+        t.row = 0;
         a.clear = false;
+    } else {
+        t.erase(out)?;
     }
     for msg in a.log.drain(..) {
-        let mut e = Editor::default();
-        e.set(msg);
-        let (mut rows, x, _) = e.layout(w.max(1) as usize);
-        if x == 0 && rows.len() > 1 && rows.last().unwrap().is_empty() {
-            rows.pop();
+        if msg.starts_with("❯ ") || msg.starts_with("● ") || msg == HELP {
+            write!(out, "\r\n")?;
         }
-        for chunk in rows.chunks(128) {
-            t.insert_before(chunk.len() as u16, |b| {
-                for (i, row) in chunk.iter().enumerate() {
-                    let style = if row.starts_with("❯") || row.starts_with("ragent ") {
-                        mint
-                    } else {
-                        Style::default()
-                    };
-                    b.set_string(0, i as u16, row, style);
-                    // Inline history emits every cell, including wide glyph placeholders.
-                    let mut skip = 0;
-                    for x in 0..w {
-                        let cell = &mut b[(x, i as u16)];
-                        if skip > 0 {
-                            cell.set_symbol("");
-                            skip -= 1;
-                        } else {
-                            skip = unicode_width::UnicodeWidthStr::width(cell.symbol())
-                                .saturating_sub(1);
-                        }
-                    }
-                }
-            })?;
+        let style = if msg.starts_with("❯ ") || msg.starts_with("ragent ") {
+            mint
+        } else {
+            Style::default()
+        };
+        paint(out, style, &msg.replace('\n', "\r\n"))?;
+        write!(out, "\r\n")?;
+        a.transcript.push(msg);
+    }
+    // Never let a live row wrap into another row during a remote resize.
+    queue!(out, terminal::DisableLineWrap)?;
+    let area = Rect::new(0, 0, cols, height as u16);
+    let (rows, x, y) = a.edit.layout(width - 2);
+    let dim = Style::default().dim();
+    let mut lines = Vec::<Line>::new();
+    if let Some(start) = a.start {
+        let mut reply = Editor::default();
+        reply.set(format!("● {}", a.reply()));
+        let (parts, _, _) = reply.layout(width);
+        if height >= 7 {
+            lines.push(Line::default());
+        }
+        let n = height.saturating_sub(5 + lines.len()).min(3);
+        lines.extend(
+            parts
+                .iter()
+                .skip(parts.len().saturating_sub(n))
+                .cloned()
+                .map(Line::from),
+        );
+        if height >= 5 {
+            let spinner = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
+                .chars()
+                .nth((start.elapsed().as_millis() / 90 % 10) as usize)
+                .unwrap();
+            lines.push(Line::styled(
+                format!(
+                    "{spinner} Working…  {:.1}s   Esc interrupt",
+                    start.elapsed().as_secs_f32()
+                ),
+                mint,
+            ));
         }
     }
-    t.draw(|f| {
-        let area = f.area();
-        let width = area.width as usize;
-        let height = area.height as usize;
-        if width < 6 || height < 4 {
-            f.render_widget("Resize", area);
-            return;
-        }
-        let (rows, x, y) = a.edit.layout(width - 2);
-        let dim = Style::default().dim();
-        let mut lines = Vec::<Line>::new();
-        if let Some(start) = a.start {
-            let mut reply = Editor::default();
-            reply.set(format!("● {}", a.reply()));
-            let (parts, _, _) = reply.layout(width);
-            let n = height.saturating_sub(5).min(3);
-            lines.extend(
-                parts
-                    .iter()
-                    .skip(parts.len().saturating_sub(n))
-                    .cloned()
-                    .map(Line::from),
-            );
-            if height >= 5 {
-                let spinner = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
-                    .chars()
-                    .nth((start.elapsed().as_millis() / 90 % 10) as usize)
-                    .unwrap();
-                lines.push(Line::styled(
-                    format!(
-                        "{spinner} Working…  {:.1}s   Esc interrupt",
-                        start.elapsed().as_secs_f32()
-                    ),
-                    mint,
-                ));
-            }
-        }
-        let rule = Line::styled("─".repeat(width), dim);
-        lines.push(rule.clone());
-        let limit = height - lines.len() - 2;
-        let choices = a.menu.len().min(limit - 1);
-        let visible = (limit - choices).min(rows.len());
-        let offset = (y + 1).saturating_sub(visible);
-        let cursor = (
-            area.x + 2 + x as u16,
-            area.y + (lines.len() + y - offset) as u16,
-        );
-        for (i, row) in rows.iter().enumerate().skip(offset).take(visible) {
-            let value = if a.edit.text.is_empty() {
-                Span::styled("Ask anything…", dim)
-            } else {
-                Span::raw(row.as_str())
-            };
-            lines.push(Line::from(vec![
-                Span::styled(if i == 0 { "❯ " } else { "  " }, mint),
-                value,
-            ]));
-        }
-        lines.push(rule);
-        let hint = if a.search {
-            "History · Esc close"
-        } else if a.start.is_some() {
-            "mock · draft only"
+    let rule = Line::styled("─".repeat(width), dim);
+    lines.push(rule.clone());
+    let limit = height - lines.len() - 2;
+    let choices = a.menu.len().min(limit - 1);
+    let visible = (limit - choices).min(rows.len());
+    let offset = (y + 1).saturating_sub(visible);
+    let cursor = (
+        area.x + 2 + x as u16,
+        area.y + (lines.len() + y - offset) as u16,
+    );
+    for (i, row) in rows.iter().enumerate().skip(offset).take(visible) {
+        let value = if a.edit.text.is_empty() {
+            Span::styled("Ask anything…", dim)
         } else {
-            "mock · / commands · ? help"
+            Span::raw(row.as_str())
         };
-        lines.push(Line::styled(hint, dim));
-        for (i, item) in a
-            .menu
-            .iter()
-            .enumerate()
-            .skip((a.selected + 1).saturating_sub(choices))
-            .take(choices)
-        {
-            lines.push(if i == a.selected {
-                Line::styled(format!("❯ {item}"), mint)
-            } else {
-                Line::raw(format!("  {item}"))
-            });
+        lines.push(Line::from(vec![
+            Span::styled(if i == 0 { "❯ " } else { "  " }, mint),
+            value,
+        ]));
+    }
+    lines.push(rule);
+    let hint = if a.search {
+        "History · Esc close"
+    } else if a.start.is_some() {
+        "mock · draft only"
+    } else {
+        "mock · / commands · ? help"
+    };
+    lines.push(Line::styled(hint, dim));
+    for (i, item) in a
+        .menu
+        .iter()
+        .enumerate()
+        .skip((a.selected + 1).saturating_sub(choices))
+        .take(choices)
+    {
+        lines.push(if i == a.selected {
+            Line::styled(format!("❯ {item}"), mint)
+        } else {
+            Line::raw(format!("  {item}"))
+        });
+    }
+
+    for (i, line) in lines.iter().enumerate() {
+        if i > 0 {
+            write!(out, "\r\n")?;
         }
-        f.render_widget(Paragraph::new(lines), area);
-        f.set_cursor_position(cursor);
-    })?;
-    Ok(())
+        for span in &line.spans {
+            paint(
+                out,
+                line.style.patch(span.style),
+                &span.content.replace('\n', " "),
+            )?;
+        }
+    }
+    let up = lines.len() as u16 - 1 - cursor.1;
+    if up > 0 {
+        queue!(out, cursor::MoveUp(up))?;
+    }
+    t.row = cursor.1;
+    queue!(
+        out,
+        cursor::MoveToColumn(cursor.0),
+        terminal::EnableLineWrap,
+        cursor::Show,
+        terminal::EndSynchronizedUpdate
+    )
 }
 
 struct Restore;
 impl Drop for Restore {
     fn drop(&mut self) {
-        let _ = execute!(stdout(), DisableBracketedPaste, crossterm::cursor::Show);
+        let _ = execute!(
+            stdout(),
+            DisableBracketedPaste,
+            terminal::EnableLineWrap,
+            crossterm::cursor::Show,
+            terminal::EndSynchronizedUpdate
+        );
         let _ = disable_raw_mode();
     }
 }
@@ -434,7 +508,7 @@ pub fn run() -> io::Result<()> {
     enable_raw_mode()?;
     let _restore = Restore;
     execute!(stdout(), EnableBracketedPaste)?;
-    let mut t = screen()?;
+    let mut t = Screen::default();
     loop {
         if a.start.is_some() && a.reply() == REPLY {
             a.stop(false);
@@ -456,16 +530,8 @@ pub fn run() -> io::Result<()> {
             _ => {}
         }
     }
-    t.clear()
-}
-
-fn screen() -> io::Result<Screen> {
-    Terminal::with_options(
-        CrosstermBackend::new(stdout()),
-        TerminalOptions {
-            viewport: Viewport::Inline(11),
-        },
-    )
+    t.erase(&mut stdout())?;
+    stdout().flush()
 }
 
 #[cfg(test)]
@@ -508,5 +574,49 @@ mod tests {
     #[test]
     fn paste_is_plain_text() {
         assert_eq!(clean("一\r\n二\x1b[0m"), "一\n二[0m");
+    }
+}
+
+#[cfg(test)]
+mod resize_tests {
+    use super::*;
+    fn frame(screen: &mut Screen, app: &mut App, size: (u16, u16)) -> String {
+        let mut bytes = Vec::new();
+        render(screen, app, Style::default(), size, &mut bytes).unwrap();
+        let out = String::from_utf8(bytes).unwrap();
+        assert!(!out.contains("\x1b[6n"));
+        out
+    }
+    #[test]
+    fn history_is_not_padded_wrapped_or_repeated() {
+        let mut t = Screen::default();
+        let mut a = App::default();
+        a.edit.insert("中文 one long message");
+        a.submit();
+        let first = frame(&mut t, &mut a, (8, 8));
+        assert!(first.contains("\r\n❯ 中文 one long message\x1b"));
+        for w in [120, 20, 1, 0, 80] {
+            for h in 0..16 {
+                let f = frame(&mut t, &mut a, (w, h));
+                assert!(!f.contains("one long message"));
+            }
+        }
+        a.stop(true);
+        frame(&mut t, &mut a, (90, 24));
+        assert_eq!(a.transcript.len(), 2);
+        assert!(a.transcript[1].contains("Interrupted"));
+    }
+    #[test]
+    fn tiny_window_defers_output_and_preserves_draft() {
+        let mut t = Screen::default();
+        let mut a = App::default();
+        a.edit.insert("first");
+        a.submit();
+        a.edit.insert("draft");
+        assert!(frame(&mut t, &mut a, (2, 1)).is_empty());
+        a.stop(false);
+        let text = frame(&mut t, &mut a, (90, 20));
+        assert!(text.contains("❯ first") && text.contains("● ") && text.contains("draft"));
+        assert_eq!(a.transcript.len(), 2);
     }
 }

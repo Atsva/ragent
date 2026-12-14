@@ -26,11 +26,11 @@ cargo run --locked -p ragent
 | Ctrl+C | 中断生成，空闲时清空输入 |
 | Ctrl+L | 清屏 |
 | ? | 空输入时显示帮助 |
-| / | 选择 /help、/new、/clear、/exit |
+| / | 选择 /help、/new、/history、/clear、/exit |
 | @ | 补全当前目录下的路径，只插入文本 |
 | Tab / Esc | 补全或关闭菜单 |
 
-历史只保存在内存中。/new 重置输入历史，/clear 清理显示区域。首次启动会创建 ~/.ragent/welcomed 标记。设置 NO_COLOR 可关闭颜色。
+历史只保存在内存中。缩放后若需要重新查看本次会话，使用 `/history` 清屏并重印记录，终端滚动历史中可能保留原来的副本。`/new` 重置会话和输入历史，`/clear` 只清理显示区域。窗口小于 6 列或 4 行时暂停绘制，放大后恢复。首次启动会创建 ~/.ragent/welcomed 标记。设置 NO_COLOR 可关闭颜色。
 
 ## 开发
 

@@ -145,8 +145,40 @@ fn prose(text: &str, mint: Style) -> Line<'static> {
     let mut destination = None;
     let mut styles = vec![base];
     let mut prefix = true;
-    for event in Parser::new(&source) {
+    // CommonMark leaves both delimiters literal when closing punctuation
+    // touches a Han character. Only pair unescaped, literal text events.
+    let mut opening: Option<usize> = None;
+    let mut events = Parser::new(&source).into_offset_iter().peekable();
+    while let Some((event, range)) = events.next() {
         let style = *styles.last().unwrap();
+        if matches!(&event,Event::Text(t) if t.as_ref()=="*")
+            && source[range.start..].starts_with("**")
+            && !source[..range.start].ends_with(['\\', '*'])
+            && !source[range.start + 2..].starts_with('*')
+            && events
+                .next_if(|(e, r)| {
+                    r.start == range.end && matches!(e,Event::Text(t) if t.as_ref()=="*")
+                })
+                .is_some()
+        {
+            let before = &source[..range.start];
+            let after = &source[range.start + 2..];
+            if before.ends_with([
+                '）', ')', '】', '》', '」', '』', '”', '：', '。', '！', '？',
+            ]) && after.starts_with(|c: char| ('一'..='鿿').contains(&c))
+                && let Some(index) = opening.take()
+            {
+                spans.remove(index);
+                for span in &mut spans[index..] {
+                    span.style = span.style.bold();
+                }
+                continue;
+            }
+            opening = (!after.is_empty() && !after.starts_with(char::is_whitespace))
+                .then_some(spans.len());
+            spans.push(Span::styled("**", style));
+            continue;
+        }
         match event {
             Event::Start(tag) => styles.push(match tag {
                 Tag::Strong => style.bold(),
@@ -191,6 +223,33 @@ fn prose(text: &str, mint: Style) -> Line<'static> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn chinese_strong_after_parenthesis() {
+        let style = Style::default();
+        let line = prose("Rust 的**所有权（Ownership）**机制", style);
+        assert_eq!(line.to_string(), "Rust 的所有权（Ownership）机制");
+        assert!(
+            line.spans
+                .iter()
+                .any(|s| s.content == "所有权（Ownership）" && s.style == style.bold())
+        );
+        assert_eq!(
+            prose("看`**原文）**机制`", style).to_string(),
+            "看**原文）**机制"
+        );
+        for literal in [
+            "**未完成）",
+            "a ** b",
+            "没有开头）**机制",
+            r"\**转义）**机制",
+        ] {
+            assert_eq!(
+                prose(literal, style).to_string(),
+                literal.trim_start_matches('\\')
+            );
+        }
+    }
+
     #[test]
     fn inline_markup() {
         let mint = Style::default().cyan();

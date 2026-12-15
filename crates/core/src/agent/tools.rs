@@ -5,10 +5,10 @@ use std::{collections::BTreeMap, future::Future, pin::Pin, sync::Arc};
 
 pub type Output = Result<String, String>;
 pub(crate) type Action = Pin<Box<dyn Future<Output = Output> + Send>>;
-type Prepare = Box<dyn Fn(&str) -> Result<Action, String> + Send + Sync>;
+type Prepare = Box<dyn Fn(&str) -> Result<(String, Action), String> + Send + Sync>;
 
 pub trait Tool: Send + Sync + 'static {
-    type Args: DeserializeOwned + JsonSchema + Send + 'static;
+    type Args: DeserializeOwned + serde::Serialize + JsonSchema + Send + 'static;
     fn name(&self) -> &'static str;
     fn description(&self) -> &'static str;
     fn validate(&self, _args: &Self::Args) -> Result<(), String> {
@@ -42,11 +42,12 @@ impl Registry {
         };
         let tool = Arc::new(tool);
         let prepare: Prepare = Box::new(move |raw| {
-            let args = serde_json::from_str(raw).map_err(|_| "invalid arguments")?;
+            let args: T::Args = serde_json::from_str(raw).map_err(|_| "invalid arguments")?;
             tool.validate(&args)?;
             let tool = tool.clone();
             // Delay even the call to run until approval.
-            Ok(Box::pin(async move { tool.run(args).await }))
+            let arguments = serde_json::to_string(&args).map_err(|_| "invalid arguments")?;
+            Ok((arguments, Box::pin(async move { tool.run(args).await })))
         });
         self.entries.insert(name, (definition, prepare));
         Ok(())
@@ -56,7 +57,7 @@ impl Registry {
         self.entries.values().map(|(d, _)| d).collect()
     }
 
-    pub(crate) fn prepare(&self, call: &super::Call) -> Result<Action, String> {
+    pub(crate) fn prepare(&self, call: &super::Call) -> Result<(String, Action), String> {
         let (_, prepare) = self.entries.get(call.name.as_str()).ok_or("unknown tool")?;
         prepare(&call.arguments)
     }

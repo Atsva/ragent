@@ -12,3 +12,9 @@ serde_json = "1"
 eventsource-stream = "0.2"
 futures-util = "0.3"
 schemars = "1"
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["fs"] }
+
+[dev-dependencies]
+tempfile = "3"

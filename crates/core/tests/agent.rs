@@ -5,7 +5,7 @@ use std::{
 };
 use tokio::time::timeout;
 
-#[derive(serde::Deserialize, schemars::JsonSchema)]
+#[derive(serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct Args {
     a: i32,
@@ -43,7 +43,12 @@ impl PermissionPolicy for Policy {
 }
 struct Script;
 impl Provider for Script {
-    async fn generate(&self, m: &[Message], tools: &[&Definition]) -> Result<Response, String> {
+    async fn generate(
+        &self,
+        m: &[Message],
+        tools: &[&Definition],
+        _: Stream<'_>,
+    ) -> Result<Response, String> {
         assert_eq!(
             tools.iter().map(|d| d.name).collect::<Vec<_>>(),
             ["add", "ask", "deny"]
@@ -273,7 +278,12 @@ async fn cancellation_isolated() {
 async fn incomplete_stream_never_executes_or_enters_context() {
     struct Partial;
     impl Provider for Partial {
-        async fn generate(&self, m: &[Message], _: &[&Definition]) -> Result<Response, String> {
+        async fn generate(
+            &self,
+            m: &[Message],
+            _: &[&Definition],
+            _: Stream<'_>,
+        ) -> Result<Response, String> {
             let mut r = Response::default();
             assert_eq!(m.len(), 1);
             r.fragment(0, Some("x"), "add", r#"{"a":2,"#)?;

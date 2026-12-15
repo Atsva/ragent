@@ -55,3 +55,5 @@ fn completion_allows_another_turn() {
 }
 pub mod agent;
 pub mod chat;
+#[cfg(unix)]
+mod workspace;

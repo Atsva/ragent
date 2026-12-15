@@ -43,24 +43,32 @@ impl Endpoint {
     }
 }
 
-fn load() -> Result<(String, Provider), String> {
+fn load() -> Result<(String, Provider, bool), String> {
     let mut args = env::args().skip(1);
     let mut selected = None;
+    let mut read_only = false;
+    let mut mock = false;
     while let Some(arg) = args.next() {
         match arg.as_str() {
-            "--mock" => return Ok(("mock".into(), Provider::Mock)),
+            "--read-only" => read_only = true,
+            "--mock" => mock = true,
             "--model" => {
                 selected = Some(args.next().ok_or("Expected provider/model after --model")?)
             }
-            _ => return Err("Usage: ragent [--mock | --model provider/model]".into()),
+            _ => {
+                return Err("Usage: ragent [--read-only] [--mock | --model provider/model]".into());
+            }
         }
+    }
+    if mock {
+        return Ok(("mock".into(), Provider::Mock, read_only));
     }
     let path = PathBuf::from(env::var_os("HOME").ok_or("HOME unavailable. Use --mock")?)
         .join(".ragent/config.toml");
     let raw = match fs::read_to_string(path) {
         Ok(s) => s,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound && selected.is_none() => {
-            return Ok(("mock".into(), Provider::Mock));
+            return Ok(("mock".into(), Provider::Mock, read_only));
         }
         Err(e) => return Err(format!("Cannot read ~/.ragent/config.toml ({})", e.kind())),
     };
@@ -82,12 +90,26 @@ fn load() -> Result<(String, Provider), String> {
         key,
         endpoint.include_usage.unwrap_or(true),
     )?;
-    Ok((name, provider))
+    Ok((name, provider, read_only))
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let (name, provider) = load()?;
-    ragent_tui::run(name, Chat::new(provider)?)?;
+    let (mut name, provider, read_only) = load()?;
+    let chat = if read_only {
+        if matches!(provider, Provider::Mock) {
+            return Err("--read-only requires a configured provider".into());
+        }
+        #[cfg(not(unix))]
+        return Err("--read-only requires Unix".into());
+        #[cfg(unix)]
+        {
+            name.push_str(" · read-only");
+            Chat::read_only(provider, &env::current_dir()?)?
+        }
+    } else {
+        Chat::new(provider)?
+    };
+    ragent_tui::run(name, chat)?;
     Ok(())
 }
 

@@ -164,6 +164,14 @@ impl App {
         }
     }
     fn stop(&mut self, cancel: bool) {
+        if cancel
+            && let Some(chat) = &mut self.chat
+            && !chat.cancel()
+        {
+            // Completion won the race. Render the queued reply and its actual outcome.
+            self.tick();
+            return;
+        }
         if self
             .state
             .handle(if cancel {
@@ -178,9 +186,6 @@ impl App {
                 std::mem::take(&mut self.partial),
                 if cancel { " ■ Interrupted" } else { "" }
             ));
-            if let Some(chat) = &mut self.chat {
-                chat.cancel();
-            }
             self.start = None;
         }
     }

@@ -1,6 +1,6 @@
 # ragent
 
-极简的 Rust 终端 Agent。支持 OpenAI 兼容的 Chat Completions 流式多轮对话。没有配置文件时使用离线模拟回复。当前版本不执行工具。
+极简的 Rust 终端 Agent。支持 OpenAI 兼容的 Chat Completions 流式多轮对话。没有配置文件时使用离线模拟回复。默认纯聊天，可显式启用只读工作区。
 
 ## 运行
 
@@ -11,7 +11,7 @@ sh scripts/setup.sh
 cargo run --locked -p ragent
 ```
 
-输入一条消息，按 Enter。回复生成期间可以编辑下一条消息。按 Esc 中断，草稿会保留，再按 Enter 发送。空输入时按 Ctrl+D 退出。
+输入一条消息，按 Enter。回复生成期间可以编辑下一条消息。按 Esc 中断，草稿会保留，再按 Enter 发送。如果模型回合已完成，Esc 会保留尚未显示完的回复和用量。空输入时按 Ctrl+D 退出。
 
 ## 接入模型
 
@@ -35,8 +35,23 @@ cargo run --locked
 - 每个服务商只能选一种方式。用 `api_key_env = "MY_API_KEY"` 引用已导出的环境变量，或将该行替换为 `api_key = "你的密钥"`。程序自动添加 Bearer 前缀，不读取 config.env。直接存储时建议先执行 `chmod 600 ~/.ragent/config.toml`，不要提交或分享含密钥的文件。
 - `include_usage` 默认开启，底栏显示服务端返回的本轮输入和输出 token 数。若接口不接受 stream_options，设为 false。未返回用量时不显示估算值。
 - `cargo run -- --mock` 强制离线。配置错误或缺少指定密钥时启动会报错。
-- 发送消息会把本轮输入和之前成功完成的问答发往所选服务，可能产生费用。中断会断开本地请求，服务端可能已开始计费。失败或取消的轮次只留在界面记录中。
+- 发送消息会把本轮输入和之前成功完成的问答发往所选服务，可能产生费用。中断会断开本地请求，服务端可能已开始计费。失败或取消的轮次不会进入后续模型上下文。
 - `/clear` 只清屏，`/new` 清空模型上下文。目前没有自动压缩，长对话可能超过模型限制。退出后记录不保存。
+
+## 只读工作区（Unix）
+
+在允许发送给所选模型服务的项目目录中启动。SSH 下工作区位于服务器上。服务需支持 Chat Completions 流式函数调用。
+
+```sh
+cargo run --locked -- --read-only
+```
+
+底栏显示 read-only。试试「请先列出当前目录，再读取 README.md 前 10 行，概括项目用途并注明行号」。对话显示工具名、相对路径和失败提示。每轮最多 8 次模型请求，每步最多 16 个调用。各步骤都返回用量时显示总和。
+
+**启用后，模型可直接列出目录和读取文本，无逐次确认。** 工具结果会发给所配服务，并在本次会话中随上下文重复发送。请只在可信、可分享的目录启用。程序跳过隐藏路径、符号链接、target、node_modules 和部分密钥文件名，未解析 .gitignore，无法识别所有敏感信息。只读模式不提供系统沙箱。退出后去掉参数即可恢复纯聊天。
+
+- `list_dir` 默认列出当前目录，最多返回 200 项，扫描最多 4096 项。
+- `read_file` 支持 1 MiB 以内的 UTF-8 普通文件。起始行从 1 计数，默认 120 行，最多 200 行。请求超过 200 行会自动按 200 行处理并提示。单次内容上限 16 KiB，截断时返回下一次的起始行。单行过长只预览可容纳的 UTF-8 前缀，继续读取会跳到下一行。
 
 ## 操作
 
@@ -75,4 +90,4 @@ cargo run --locked
 
 ## 开发文档
 
-[当前架构](docs/architecture.md) · [设计决策](docs/decisions.md) · [开发流程](CONTRIBUTING.md) · [M3.1 验收计划](docs/milestones/m3.1.md)
+[当前架构](docs/architecture.md) · [设计决策](docs/decisions.md) · [开发流程](CONTRIBUTING.md) · [M3.1 验收计划](docs/milestones/m3.1.md) · [M3.2 实机测试](docs/milestones/m3.2.md)

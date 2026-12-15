@@ -56,6 +56,17 @@ impl Provider for Script {
                     assert_eq!(m.len(), 1);
                     r.text = "ok".into()
                 }
+                "panic" => panic!("provider panic"),
+                "cancel_batch" => {
+                    for (id, a) in [2, -2, 4].into_iter().enumerate() {
+                        r.fragment(
+                            id,
+                            Some(&format!("c{id}")),
+                            "add",
+                            &format!(r#"{{"a":{a},"b":3}}"#),
+                        )?;
+                    }
+                }
                 "hang" => std::future::pending().await,
                 "many" => {
                     for i in 0..30 {
@@ -154,6 +165,17 @@ async fn serial_batches() {
         let (events, o) = drain(rt.start(input.into()).unwrap()).await;
         assert_eq!(o, Outcome::Completed);
         assert_eq!(*log.0.lock().unwrap(), expected);
+        if input == "mixed" {
+            use CallStatus::*;
+            assert_eq!(
+                rt.records()[0]
+                    .calls
+                    .iter()
+                    .map(|c| c.status)
+                    .collect::<Vec<_>>(),
+                [Rejected, Rejected, Rejected, Failed, Succeeded]
+            );
+        }
         let results = events
             .into_iter()
             .filter_map(|e| match e {
@@ -233,6 +255,9 @@ async fn cancellation_isolated() {
         })
         .await
         .unwrap();
+        if input == "ask" {
+            assert_eq!(rt.records()[0].calls[0].status, CallStatus::NotStarted);
+        }
         let next = rt.start("chat".into()).unwrap();
         assert!(!rt.cancel(turn.id));
         if let Some(tx) = late {
@@ -266,4 +291,55 @@ async fn incomplete_stream_never_executes_or_enters_context() {
         );
     }
     assert!(log.0.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn provider_panic_finishes_once_and_allows_retry() {
+    let (mut rt, _) = setup(2);
+    let (events, outcome) = drain(rt.start("panic".into()).unwrap()).await;
+    assert!(matches!(events.as_slice(), [Event::Generating]));
+    assert!(matches!(outcome, Outcome::Failed(_)));
+    assert_eq!(rt.phase(), Phase::Idle);
+    let records = rt.records();
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0].outcome, outcome);
+    assert_eq!(
+        drain(rt.start("chat".into()).unwrap()).await.1,
+        Outcome::Completed
+    );
+}
+
+#[tokio::test]
+async fn cancellation_preserves_each_call_in_a_batch() {
+    let (mut rt, log) = setup(2);
+    let turn = rt.start("cancel_batch".into()).unwrap();
+    timeout(Duration::from_secs(2), async {
+        while log.0.lock().unwrap().len() < 2 {
+            tokio::task::yield_now().await
+        }
+    })
+    .await
+    .unwrap();
+    assert!(rt.cancel(turn.id));
+    assert_eq!(drain(turn).await.1, Outcome::Cancelled);
+    assert_eq!(*log.0.lock().unwrap(), [2, -2]);
+    let records = rt.records();
+    let calls: Vec<_> = records[0]
+        .calls
+        .iter()
+        .map(|c| (c.step, c.id.as_str(), c.status))
+        .collect();
+    assert_eq!(
+        calls,
+        [
+            (1, "c0", CallStatus::Succeeded),
+            (1, "c1", CallStatus::Unconfirmed),
+            (1, "c2", CallStatus::NotStarted)
+        ]
+    );
+    // Script checks that the next request contains only its new user message.
+    assert_eq!(
+        drain(rt.start("chat".into()).unwrap()).await.1,
+        Outcome::Completed
+    );
 }

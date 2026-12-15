@@ -1,4 +1,6 @@
 //! Offline-capable agent loop. Each turn has its own event stream.
+use futures_util::FutureExt;
+use std::panic::AssertUnwindSafe;
 mod model;
 mod tools;
 pub use model::*;
@@ -36,10 +38,30 @@ pub struct Update {
     pub step: usize,
     pub event: Event,
 }
+/// Execution facts are separate from the provider's message protocol.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CallStatus {
+    NotStarted,
+    /// Validation or authorization prevented execution.
+    Rejected,
+    /// Execution began, but no result was observed. Never assume rollback.
+    Unconfirmed,
+    Succeeded,
+    Failed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CallRecord {
+    pub step: usize,
+    pub id: String,
+    pub status: CallStatus,
+}
+
 #[derive(Debug, Clone)]
 pub struct Record {
     pub turn: u64,
     pub messages: Vec<Message>,
+    pub calls: Vec<CallRecord>,
     pub outcome: Outcome,
 }
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -133,6 +155,7 @@ impl<P: Provider, A: PermissionPolicy> AgentRuntime<P, A> {
             sender,
             id,
             step: 0,
+            calls: Vec::new(),
             history: session.lock().unwrap().context.clone(),
             messages: vec![Message::User(input)],
         };
@@ -140,9 +163,13 @@ impl<P: Provider, A: PermissionPolicy> AgentRuntime<P, A> {
             let disconnect = runner.sender.clone();
             let outcome = tokio::select! {
                 biased;
-                _=cancel.recv()=>Outcome::Cancelled,
-                _=disconnect.closed()=>Outcome::Cancelled,
-                result=runner.run()=>result.unwrap_or_else(Outcome::Failed),
+                _ = cancel.recv() => Outcome::Cancelled,
+                _ = disconnect.closed() => Outcome::Cancelled,
+                // Never resume a panicked runner. Only its records survive finalization.
+                result = AssertUnwindSafe(runner.run()).catch_unwind() => match result {
+                    Ok(result) => result.unwrap_or_else(Outcome::Failed),
+                    Err(_) => Outcome::Failed("agent turn panicked".into()),
+                },
             };
             let mut state = session.lock().unwrap();
             let outcome = if state.phase == Phase::Cancelling {
@@ -157,6 +184,7 @@ impl<P: Provider, A: PermissionPolicy> AgentRuntime<P, A> {
             state.records.push(Record {
                 turn: id,
                 messages: runner.messages,
+                calls: runner.calls,
                 outcome: outcome.clone(),
             });
             cancel.close();
@@ -177,6 +205,7 @@ struct TurnRunner<P, A> {
     id: u64,
     step: usize,
     history: Vec<Message>,
+    calls: Vec<CallRecord>,
     messages: Vec<Message>,
 }
 impl<P: Provider, A: PermissionPolicy> TurnRunner<P, A> {
@@ -200,8 +229,10 @@ impl<P: Provider, A: PermissionPolicy> TurnRunner<P, A> {
             .await
             .map_err(|_| "receiver dropped".into())
     }
-    async fn execute(&self, call: &Call) -> Output {
-        let action = self.services.tools.prepare(call)?;
+    async fn execute(&mut self, call: &Call, index: usize) -> Output {
+        let action = self.services.tools.prepare(call).inspect_err(|_| {
+            self.calls[index].status = CallStatus::Rejected;
+        })?;
         let allowed = match self.services.policy.decide(call) {
             Permission::Allow => true,
             Permission::Deny => false,
@@ -212,14 +243,30 @@ impl<P: Provider, A: PermissionPolicy> TurnRunner<P, A> {
             }
         };
         if !allowed {
+            self.calls[index].status = CallStatus::Rejected;
             return Err("denied".into());
         }
         self.emit(Event::Executing(call.clone())).await?;
         tokio::task::yield_now().await;
-        action.await
+        // Serialize the start decision with cancel(). Do not hold the lock across tool code.
+        {
+            let state = self.session.lock().unwrap();
+            if state.phase == Phase::Cancelling {
+                return Err("cancelled".into());
+            }
+            self.calls[index].status = CallStatus::Unconfirmed;
+        }
+        let result = action.await;
+        self.calls[index].status = if result.is_ok() {
+            CallStatus::Succeeded
+        } else {
+            CallStatus::Failed
+        };
+        result
     }
     async fn run(&mut self) -> Result<Outcome, String> {
-        let definitions = self.services.tools.definitions();
+        let services = self.services.clone();
+        let definitions = services.tools.definitions();
         let mut copied = 0;
         while self.step < self.services.max_steps {
             self.step += 1;
@@ -233,6 +280,13 @@ impl<P: Provider, A: PermissionPolicy> TurnRunner<P, A> {
                 .generate(&self.history, &definitions)
                 .await?
                 .finish()?;
+            // Register the entire batch before the first possible backpressure point.
+            let base = self.calls.len();
+            self.calls.extend(calls.iter().map(|call| CallRecord {
+                step: self.step,
+                id: call.id.clone(),
+                status: CallStatus::NotStarted,
+            }));
             let reply = Message::Assistant {
                 text,
                 calls: calls.clone(),
@@ -242,8 +296,8 @@ impl<P: Provider, A: PermissionPolicy> TurnRunner<P, A> {
             if calls.is_empty() {
                 return Ok(Outcome::Completed);
             }
-            for call in calls {
-                let result = self.execute(&call).await;
+            for (offset, call) in calls.into_iter().enumerate() {
+                let result = self.execute(&call, base + offset).await;
                 let message = Message::Tool {
                     id: call.id,
                     result,

@@ -19,11 +19,18 @@ pub enum Message {
     Tool { id: String, result: Output },
 }
 
+#[derive(Debug, Clone, Copy, serde::Deserialize, Default)]
+pub struct Usage {
+    pub prompt_tokens: u64,
+    pub completion_tokens: u64,
+}
+
 pub trait Provider: Send + Sync + 'static {
     fn generate(
         &self,
         messages: &[Message],
         tools: &[&Definition],
+        stream: super::Stream<'_>,
     ) -> impl Future<Output = Result<Response, String>> + Send;
 }
 

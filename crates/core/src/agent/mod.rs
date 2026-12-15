@@ -26,12 +26,39 @@ pub enum Outcome {
 }
 #[derive(Debug)]
 pub enum Event {
+    Delta(String),
+    Usage(Usage),
     Generating,
     WaitingApproval(Call, oneshot::Sender<bool>),
     Executing(Call),
     Message(Message),
     Finished(Outcome),
 }
+#[derive(Debug)]
+pub struct Stream<'a> {
+    sender: &'a mpsc::Sender<Update>,
+    turn: u64,
+    step: usize,
+}
+impl Stream<'_> {
+    async fn send(&self, event: Event) -> Result<(), String> {
+        self.sender
+            .send(Update {
+                turn: self.turn,
+                step: self.step,
+                event,
+            })
+            .await
+            .map_err(|_| "cancelled".into())
+    }
+    pub async fn text(&self, text: &str) -> Result<(), String> {
+        self.send(Event::Delta(text.into())).await
+    }
+    pub async fn usage(&self, usage: Usage) -> Result<(), String> {
+        self.send(Event::Usage(usage)).await
+    }
+}
+
 #[derive(Debug)]
 pub struct Update {
     pub turn: u64,
@@ -110,6 +137,10 @@ impl<P: Provider, A: PermissionPolicy> AgentRuntime<P, A> {
             turn: 0,
             cancel: None,
         }
+    }
+    pub fn reset(&mut self) {
+        self.cancel.take();
+        self.session = Default::default();
     }
     pub fn records(&self) -> Vec<Record> {
         self.session.lock().unwrap().records.clone()
@@ -230,10 +261,14 @@ impl<P: Provider, A: PermissionPolicy> TurnRunner<P, A> {
             .map_err(|_| "receiver dropped".into())
     }
     async fn execute(&mut self, call: &Call, index: usize) -> Output {
-        let action = self.services.tools.prepare(call).inspect_err(|_| {
+        let (arguments, action) = self.services.tools.prepare(call).inspect_err(|_| {
             self.calls[index].status = CallStatus::Rejected;
         })?;
-        let allowed = match self.services.policy.decide(call) {
+        let call = Call {
+            arguments,
+            ..call.clone()
+        };
+        let allowed = match self.services.policy.decide(&call) {
             Permission::Allow => true,
             Permission::Deny => false,
             Permission::Ask => {
@@ -277,7 +312,15 @@ impl<P: Provider, A: PermissionPolicy> TurnRunner<P, A> {
             let (text, calls) = self
                 .services
                 .provider
-                .generate(&self.history, &definitions)
+                .generate(
+                    &self.history,
+                    &definitions,
+                    Stream {
+                        sender: &self.sender,
+                        turn: self.id,
+                        step: self.step,
+                    },
+                )
                 .await?
                 .finish()?;
             // Register the entire batch before the first possible backpressure point.

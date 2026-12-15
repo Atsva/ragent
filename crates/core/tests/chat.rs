@@ -10,10 +10,16 @@ use std::{
 const OK: &str = "data: {\"choices\":[{\"delta\":{\"content\":\"你好\"}}]}\r\n\r\ndata: {\"choices\":[],\"usage\":{\"prompt_tokens\":7,\"completion_tokens\":2}}\n\ndata: [DONE]\n\n";
 
 fn server(responses: Vec<&'static str>) -> (Chat, thread::JoinHandle<Vec<Value>>) {
+    fixture(responses, |p| Chat::new(p).unwrap())
+}
+
+fn fixture(
+    responses: Vec<&'static str>,
+    make: impl FnOnce(Provider) -> Chat,
+) -> (Chat, thread::JoinHandle<Vec<Value>>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let base = format!("http://{}/v1/", listener.local_addr().unwrap());
-    let chat =
-        Chat::new(Provider::openai(&base, "test", Some("fixture".into()), true).unwrap()).unwrap();
+    let chat = make(Provider::openai(&base, "test", Some("fixture".into()), true).unwrap());
     let handle = thread::spawn(move || {
         let mut requests = vec![];
         for body in responses {
@@ -53,6 +59,9 @@ fn server(responses: Vec<&'static str>) -> (Chat, thread::JoinHandle<Vec<Value>>
 }
 
 fn turn(chat: &mut Chat, input: &str) -> Result<String, String> {
+    run(chat, input, (7, 2))
+}
+fn run(chat: &mut Chat, input: &str, tokens: (u64, u64)) -> Result<String, String> {
     chat.start(input.into());
     let start = Instant::now();
     let mut reply = String::new();
@@ -61,7 +70,7 @@ fn turn(chat: &mut Chat, input: &str) -> Result<String, String> {
             Some(Update::Text(s)) => reply.push_str(&s),
             Some(Update::Done(usage)) => {
                 let u = usage.unwrap();
-                assert_eq!((u.prompt_tokens, u.completion_tokens), (7, 2));
+                assert_eq!((u.prompt_tokens, u.completion_tokens), tokens);
                 return Ok(reply);
             }
             Some(Update::Error(e)) => return Err(e),
@@ -78,6 +87,7 @@ fn stream_usage_context_and_reset() {
     chat.reset();
     turn(&mut chat, "three").unwrap();
     let r = server.join().unwrap();
+    assert!(r[0].get("tools").is_none());
     assert_eq!(r[0]["stream_options"]["include_usage"], true);
     assert_eq!(r[1]["messages"][1]["content"], "你好");
     assert_eq!(r[1]["messages"][2]["content"], "two");
@@ -110,4 +120,82 @@ fn cancel_discards_buffered_updates() {
 #[test]
 fn rejects_nonlocal_plain_http() {
     assert!(Provider::openai("http://example.com", "test", None, false).is_err());
+}
+
+#[cfg(unix)]
+#[test]
+fn readonly_stream_pairs_interleaved_calls_and_sums_usage() {
+    const TOOLS: &str = r#"data: {"choices":[{"delta":{"content":"检查","tool_calls":[{"index":1,"id":"b","function":{"name":"read_file","arguments":"{\"path\":\"./"}},{"index":0,"id":"a","function":{"name":"list_dir","arguments":"{"}}]}}]}
+
+data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"}"}},{"index":1,"function":{"arguments":"demo.rs\",\"start_line\":2,\"limit\":1}"}}]},"finish_reason":"tool_calls"}]}
+
+data: {"choices":[],"usage":{"prompt_tokens":8,"completion_tokens":3}}
+
+data: [DONE]
+
+"#;
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("demo.rs"), "first\n示例\nlast").unwrap();
+    let (mut chat, server) = fixture(vec![TOOLS, OK, OK], |p| {
+        Chat::read_only(p, dir.path()).unwrap()
+    });
+    let text = run(&mut chat, "check", (15, 5)).unwrap();
+    assert_eq!(text, "检查\n· list_dir .\n\n· read_file demo.rs\n你好");
+    turn(&mut chat, "more").unwrap();
+    let requests = server.join().unwrap();
+    assert_eq!(requests[0]["tools"][1]["function"]["name"], "read_file");
+    let m = &requests[1]["messages"];
+    assert_eq!(m[2]["tool_calls"][0]["id"], "a");
+    assert_eq!(m[3]["tool_call_id"], "a");
+    assert_eq!(m[3]["content"], "demo.rs");
+    assert_eq!(m[4]["tool_call_id"], "b");
+    assert_eq!(m[4]["content"], "2: 示例\n[truncated]");
+    assert_eq!(requests[2]["messages"][5]["content"], "你好");
+}
+
+#[cfg(unix)]
+#[test]
+fn truncated_call_never_reaches_next_request() {
+    let partial = r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"a","function":{"name":"list_dir","arguments":"{}"}}]},"finish_reason":"tool_calls"}]}
+
+"#;
+    let dir = tempfile::tempdir().unwrap();
+    let (mut chat, server) = fixture(vec![partial, OK], |p| {
+        Chat::read_only(p, dir.path()).unwrap()
+    });
+    assert!(turn(&mut chat, "fail").is_err());
+    turn(&mut chat, "retry").unwrap();
+    assert_eq!(
+        server.join().unwrap()[1]["messages"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn missing_step_usage_hides_partial_totals() {
+    let call = r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"a","function":{"name":"list_dir","arguments":"{}"}}]},"finish_reason":"tool_calls"}]}
+
+data: [DONE]
+
+"#;
+    let dir = tempfile::tempdir().unwrap();
+    let (mut chat, server) = fixture(vec![call, OK], |p| Chat::read_only(p, dir.path()).unwrap());
+    chat.start("test".into());
+    let start = Instant::now();
+    loop {
+        assert!(start.elapsed() < Duration::from_secs(5));
+        match chat.poll() {
+            Some(Update::Done(usage)) => {
+                assert!(usage.is_none());
+                break;
+            }
+            Some(Update::Error(e)) => panic!("{e}"),
+            _ => thread::sleep(Duration::from_millis(5)),
+        }
+    }
+    server.join().unwrap();
 }

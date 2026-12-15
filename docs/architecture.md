@@ -1,6 +1,6 @@
 # 架构
 
-终端聊天沿用 M2.5，M3.1 在 core 独立验证工具循环。参见 [内核决策](decisions.md) 和 [M3.1 验收计划](milestones/m3.1.md)。
+当前版本见 [M3.2](milestones/m3.2.md)，下文按版本记录演进。参见 [内核决策](decisions.md) 和 [M3.1 验收计划](milestones/m3.1.md)。
 
 ## 终端交互
 
@@ -32,10 +32,18 @@ Chat 持有 Tokio 运行时与会话上下文。每轮创建独立任务和容�
 
 TurnRunner 请求 Provider，按索引汇集的 Response 会在整批调用 ID 校验通过后交给 Registry。参数校验后按顺序检查权限，每次询问绑定独立的一次性回复通道。只有成功轮次追加到模型上下文，所有轮次均保留内存记录。
 
-脚本模型和模拟工具位于集成测试。现有 Chat 和线上 OpenAI 适配器仍只提供文本聊天，尚未接入此循环。
+脚本模型和模拟工具位于集成测试。M3.1 阶段的 Chat 和线上 OpenAI 适配器只提供文本聊天。
 
 ### 异常与取消收尾
 
 回合执行期间可展开的 panic 进入统一收尾路径，记录失败、恢复 Idle 并发送一次 Finished。若已接受取消，则取消优先。进程直接终止或 panic=abort 时无法保证收尾。
 
 每轮 Record.calls 按步骤和调用 ID 保存执行事实。整批通过协议检查后先登记 NotStarted，等待审批时仍未启动。参数或授权被拒记为 Rejected。启动决策与取消共用会话锁，启动后直到获得结果前标记 Unconfirmed。收到返回值后立即标记 Succeeded 或 Failed。取消时 Unconfirmed 表示调用已启动、结果未知，不能假设外部效果已撤销。调用记录不发送给模型。
+
+## M3.2 · Chat 接入 AgentRuntime
+
+Chat 将同步 TUI 连接到 Tokio 回合。默认和模拟模式传入空工具表。只读模式注册两个工具，策略仅放行这两个名字。Provider 经有界通道发送正文增量与每步用量，最终 Message 仅用于记录和请求组装，避免重复渲染。展示层的调用提示不回传模型。
+
+OpenAI 适配器按 index 拼接调用，要求 finish_reason 为 tool_calls 且收到 [DONE]，之后由内核校验 ID、解析参数、依次执行。工具返回值以 tool_call_id 关联。工具参数先反序列化并补全默认值，再从同一份参数生成策略与展示所用的 JSON。发往模型的 Assistant 保留原调用。
+
+Unix 工作区持有启动目录描述符。路径逐级使用 openat 和 NOFOLLOW 打开，阻塞文件操作放入 spawn_blocking。取消后已调度的读取可能继续完成，但结果不会触发后续请求。此边界不隔离挂载点和硬链接。

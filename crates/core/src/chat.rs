@@ -110,7 +110,7 @@ impl agent::Provider for Provider {
             }
             return Ok(reply);
         };
-        let mut messages: Vec<_> = messages.iter().map(wire).collect();
+        let mut payload: Vec<_> = messages.iter().map(wire).collect();
         let finalizing = stream.budget == BudgetPhase::Finalizing;
         if !tools.is_empty() || finalizing {
             let mut instruction = String::from(
@@ -125,12 +125,26 @@ impl agent::Provider for Provider {
                     instruction.push_str(&format!("{remaining} requests remain including this one. The last is answer-only. Make only essential calls and answer now if possible."));
                 }
                 BudgetPhase::Finalizing => {
-                    instruction.push_str("Final request. Do not call tools. Answer the user's task now using available evidence. State conclusions and clearly identify anything unverified.");
+                    let (mut successes, mut errors) = (0, 0);
+                    for message in messages.iter().rev() {
+                        match message {
+                            Message::User(_) => break,
+                            Message::Tool { result: Ok(_), .. } => successes += 1,
+                            Message::Tool { result: Err(_), .. } => errors += 1,
+                            _ => {}
+                        }
+                    }
+                    instruction.push_str(&format!(
+                        "Final request. Do not call tools. Tool results this turn: {successes} successful, {errors} errors or rejections. \
+                         Only claim execution or success supported by matching tool results. \
+                         Never invent calls or results. Answer using available evidence. \
+                         State conclusions, what remains unverified and any work left unfinished due to the step budget."
+                    ));
                 }
             }
-            messages.insert(0, json!({"role":"system","content":instruction}));
+            payload.insert(0, json!({"role":"system","content":instruction}));
         }
-        let mut body = json!({"model":api.model,"messages":messages,"stream":true});
+        let mut body = json!({"model":api.model,"messages":payload,"stream":true});
         if !tools.is_empty() {
             body["tools"] = Value::Array(
                 tools

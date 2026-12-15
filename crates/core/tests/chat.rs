@@ -230,7 +230,9 @@ data: [DONE]
 "#;
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("third.rs"), "x\n".repeat(201)).unwrap();
-    let (mut chat, server) = fixture(vec![calls, OK], |p| Chat::read_only(p, dir.path()).unwrap());
+    let (mut chat, server) = fixture(vec![calls, OK], |p| {
+        Chat::read_only_with_budget(p, dir.path(), 2.try_into().unwrap()).unwrap()
+    });
     let text = run(&mut chat, "check", (8, 3)).unwrap();
     assert!(text.contains("read_file first.rs — start_line=0"));
     assert!(text.contains("read_file second.rs — limit=-1"));
@@ -241,6 +243,12 @@ data: [DONE]
     assert_eq!(props["limit"]["minimum"].as_f64(), Some(1.0));
     assert_eq!(props["limit"]["maximum"].as_f64(), Some(200.0));
     let m = &requests[1]["messages"];
+    assert!(
+        m[0]["content"]
+            .as_str()
+            .unwrap()
+            .contains("1 successful, 2 errors or rejections")
+    );
     assert!(m[3]["content"].as_str().unwrap().contains("start_line=0"));
     assert!(
         m[4]["content"]
@@ -251,4 +259,79 @@ data: [DONE]
     let result = m[5]["content"].as_str().unwrap();
     assert!(result.starts_with("[limit=201 capped at 200 lines]"));
     assert!(result.ends_with("200: x\n[truncated] next start_line=201"));
+}
+
+#[cfg(unix)]
+const TOOL_STEP: &str = r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"a","function":{"name":"list_dir","arguments":"{}"}}]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":1,"completion_tokens":1}}
+
+data: [DONE]
+
+"#;
+
+#[cfg(unix)]
+#[test]
+fn budget_reserves_last_request_and_does_not_leak_instructions() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut chat, server) = fixture(vec![TOOL_STEP, TOOL_STEP, TOOL_STEP, OK, OK], |p| {
+        Chat::read_only_with_budget(p, dir.path(), 4.try_into().unwrap()).unwrap()
+    });
+    let text = run(&mut chat, "explore", (10, 5)).unwrap();
+    assert_eq!(text.matches("list_dir").count(), 3);
+    assert!(text.ends_with("你好"));
+    turn(&mut chat, "early answer").unwrap();
+    let r = server.join().unwrap();
+    for (i, req) in r.iter().enumerate() {
+        assert_eq!(req.get("tools").is_none(), i == 3);
+        let messages = req["messages"].as_array().unwrap();
+        assert_eq!(messages.iter().filter(|m| m["role"] == "system").count(), 1);
+    }
+    let instruction = |i: usize| r[i]["messages"][0]["content"].as_str().unwrap();
+    assert!(instruction(1).contains("3 requests remain"));
+    assert!(instruction(2).contains("2 requests remain"));
+    assert!(instruction(3).contains("Final request"));
+    assert_eq!(r[3]["messages"][7]["role"], "tool");
+    assert_eq!(instruction(4), instruction(0));
+}
+
+#[cfg(unix)]
+#[test]
+fn final_request_rejects_tools_and_keeps_next_turn_clean() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut chat, server) = fixture(vec![TOOL_STEP, OK], |p| {
+        Chat::read_only_with_budget(p, dir.path(), 1.try_into().unwrap()).unwrap()
+    });
+    assert!(
+        turn(&mut chat, "try")
+            .unwrap_err()
+            .contains("Step limit reached (1)")
+    );
+    assert_eq!(turn(&mut chat, "retry").unwrap(), "你好");
+    for req in server.join().unwrap() {
+        assert!(req.get("tools").is_none());
+        assert_eq!(req["messages"].as_array().unwrap().len(), 2);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn final_answer_counts_only_current_turn_results() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut responses = vec![TOOL_STEP; 15];
+    responses.push(OK);
+    responses.extend([TOOL_STEP; 15]);
+    responses.push(OK);
+    let (mut chat, server) = fixture(responses, |p| Chat::read_only(p, dir.path()).unwrap());
+    for input in ["read 17 times", "repeat"] {
+        run(&mut chat, input, (22, 17)).unwrap();
+    }
+    let requests = server.join().unwrap();
+    assert_eq!(requests.len(), 32);
+    for batch in requests.as_chunks::<16>().0 {
+        let last = &batch[15];
+        assert!(last.get("tools").is_none());
+        let prompt = last["messages"][0]["content"].as_str().unwrap();
+        assert!(prompt.contains("15 successful, 0 errors"));
+        assert!(prompt.contains("matching tool results"));
+        assert!(prompt.contains("unfinished due to the step budget"));
+    }
 }

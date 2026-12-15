@@ -46,7 +46,16 @@ cargo run --locked
 cargo run --locked -- --read-only
 ```
 
-底栏显示 read-only。试试「请先列出当前目录，再读取 README.md 前 10 行，概括项目用途并注明行号」。对话显示工具名、相对路径和失败提示。每轮最多 8 次模型请求，每步最多 16 个调用。各步骤都返回用量时显示总和。
+底栏显示 read-only。试试「请先列出当前目录，再读取 README.md 前 10 行，概括项目用途并注明行号」。对话显示工具名、相对路径和失败提示。每轮默认最多 16 次模型请求，每个探索步骤最多 16 个调用。各步骤都返回用量时显示总和。
+
+可在 `~/.ragent/config.toml` 中加入独立配置表。预算按模型请求计数，一次请求返回多个工具调用也只占一步。
+
+```toml
+[agent]
+max_steps = 16
+```
+
+`max_steps` 必须是正整数。剩余 3 和 2 步（含当前请求）时提醒模型尽快收尾。最后一步只允许回答。系统会提供本轮工具成功与出错（含拒绝）的结果数，要求模型依据实际结果说明结论、未验证事项和预算内未完成的工作。设为 1 时全程无法调用工具。若模型仍要求调用工具，本轮终止，不再追加请求。模型可以提前回答，增加预算可能增加用量。
 
 **启用后，模型可直接列出目录和读取文本，无逐次确认。** 工具结果会发给所配服务，并在本次会话中随上下文重复发送。请只在可信、可分享的目录启用。程序跳过隐藏路径、符号链接、target、node_modules 和部分密钥文件名，未解析 .gitignore，无法识别所有敏感信息。只读模式不提供系统沙箱。退出后去掉参数即可恢复纯聊天。
 
@@ -90,4 +99,4 @@ cargo run --locked -- --read-only
 
 ## 开发文档
 
-[当前架构](docs/architecture.md) · [设计决策](docs/decisions.md) · [开发流程](CONTRIBUTING.md) · [M3.1 验收计划](docs/milestones/m3.1.md) · [M3.2 实机测试](docs/milestones/m3.2.md)
+[当前架构](docs/architecture.md) · [设计决策](docs/decisions.md) · [开发流程](CONTRIBUTING.md) · [M3.1 验收计划](docs/milestones/m3.1.md) · [M3.2 实机测试](docs/milestones/m3.2.md) · [M3.2.5 计划](docs/milestones/m3.2.5.md)

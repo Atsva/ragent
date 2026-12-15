@@ -1,4 +1,8 @@
 model = "deepseek/deepseek-chat"
+[agent]
+# Model requests per read-only turn, including the final answer.
+max_steps = 16
+
 
 [providers.deepseek]
 protocol = "openai"

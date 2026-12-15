@@ -1,11 +1,19 @@
+use ragent_core::chat::DEFAULT_MAX_STEPS;
 use ragent_core::chat::{Chat, Provider};
 use serde::Deserialize;
+use std::num::NonZeroUsize;
 use std::{collections::HashMap, env, fs, path::PathBuf};
 
 #[derive(Deserialize)]
 struct Config {
+    #[serde(default)]
+    agent: AgentConfig,
     model: String,
     providers: HashMap<String, Endpoint>,
+}
+#[derive(Default, Deserialize)]
+struct AgentConfig {
+    max_steps: Option<NonZeroUsize>,
 }
 #[derive(Deserialize)]
 struct Endpoint {
@@ -43,7 +51,7 @@ impl Endpoint {
     }
 }
 
-fn load() -> Result<(String, Provider, bool), String> {
+fn load() -> Result<(String, Provider, bool, NonZeroUsize), String> {
     let mut args = env::args().skip(1);
     let mut selected = None;
     let mut read_only = false;
@@ -61,14 +69,14 @@ fn load() -> Result<(String, Provider, bool), String> {
         }
     }
     if mock {
-        return Ok(("mock".into(), Provider::Mock, read_only));
+        return Ok(("mock".into(), Provider::Mock, read_only, DEFAULT_MAX_STEPS));
     }
     let path = PathBuf::from(env::var_os("HOME").ok_or("HOME unavailable. Use --mock")?)
         .join(".ragent/config.toml");
     let raw = match fs::read_to_string(path) {
         Ok(s) => s,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound && selected.is_none() => {
-            return Ok(("mock".into(), Provider::Mock, read_only));
+            return Ok(("mock".into(), Provider::Mock, read_only, DEFAULT_MAX_STEPS));
         }
         Err(e) => return Err(format!("Cannot read ~/.ragent/config.toml ({})", e.kind())),
     };
@@ -90,11 +98,16 @@ fn load() -> Result<(String, Provider, bool), String> {
         key,
         endpoint.include_usage.unwrap_or(true),
     )?;
-    Ok((name, provider, read_only))
+    Ok((
+        name,
+        provider,
+        read_only,
+        config.agent.max_steps.unwrap_or(DEFAULT_MAX_STEPS),
+    ))
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let (mut name, provider, read_only) = load()?;
+    let (mut name, provider, read_only, max_steps) = load()?;
     let chat = if read_only {
         if matches!(provider, Provider::Mock) {
             return Err("--read-only requires a configured provider".into());
@@ -104,7 +117,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         #[cfg(unix)]
         {
             name.push_str(" · read-only");
-            Chat::read_only(provider, &env::current_dir()?)?
+            Chat::read_only_with_budget(provider, &env::current_dir()?, max_steps)?
         }
     } else {
         Chat::new(provider)?
@@ -116,6 +129,33 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn step_budget_config() {
+        let parse = |extra: &str| {
+            toml::from_str::<Config>(&format!("model='test/m'\n[providers]\n{extra}"))
+        };
+        assert_eq!(
+            parse("")
+                .unwrap()
+                .agent
+                .max_steps
+                .unwrap_or(DEFAULT_MAX_STEPS)
+                .get(),
+            16
+        );
+        assert_eq!(
+            parse("[agent]\nmax_steps=1")
+                .unwrap()
+                .agent
+                .max_steps
+                .unwrap()
+                .get(),
+            1
+        );
+        for invalid in ["0", "-1", "1.5", "'2'"] {
+            assert!(parse(&format!("[agent]\nmax_steps={invalid}")).is_err());
+        }
+    }
     fn endpoint(fields: &str) -> Endpoint {
         toml::from_str(&format!(
             "protocol='openai'\nbase_url='https://example.com/v1'\n{fields}"

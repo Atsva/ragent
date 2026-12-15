@@ -34,8 +34,16 @@ pub enum Event {
     Message(Message),
     Finished(Outcome),
 }
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BudgetPhase {
+    Normal,
+    Converging { remaining: usize },
+    Finalizing,
+}
+
 #[derive(Debug)]
 pub struct Stream<'a> {
+    pub budget: BudgetPhase,
     sender: &'a mpsc::Sender<Update>,
     turn: u64,
     step: usize,
@@ -309,13 +317,21 @@ impl<P: Provider, A: PermissionPolicy> TurnRunner<P, A> {
             self.history.extend(self.messages[copied..].iter().cloned());
             copied = self.messages.len();
             tokio::task::yield_now().await;
+            // Count the current request. A plain chat has no exploration phase.
+            let budget = match (definitions.is_empty(), services.max_steps - self.step + 1) {
+                (false, 1) => BudgetPhase::Finalizing,
+                (false, remaining @ 2..=3) => BudgetPhase::Converging { remaining },
+                _ => BudgetPhase::Normal,
+            };
+            let finalizing = budget == BudgetPhase::Finalizing;
             let (text, calls) = self
                 .services
                 .provider
                 .generate(
                     &self.history,
-                    &definitions,
+                    if finalizing { &[] } else { &definitions },
                     Stream {
+                        budget,
                         sender: &self.sender,
                         turn: self.id,
                         step: self.step,
@@ -338,6 +354,10 @@ impl<P: Provider, A: PermissionPolicy> TurnRunner<P, A> {
             self.emit(Event::Message(reply)).await?;
             if calls.is_empty() {
                 return Ok(Outcome::Completed);
+            }
+            // A provider may return calls even without tool declarations.
+            if finalizing {
+                return Ok(Outcome::Limit);
             }
             for (offset, call) in calls.into_iter().enumerate() {
                 let result = self.execute(&call, base + offset).await;

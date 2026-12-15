@@ -47,13 +47,17 @@ impl Provider for Script {
         &self,
         m: &[Message],
         tools: &[&Definition],
-        _: Stream<'_>,
+        stream: Stream<'_>,
     ) -> Result<Response, String> {
-        assert_eq!(
-            tools.iter().map(|d| d.name).collect::<Vec<_>>(),
-            ["add", "ask", "deny"]
-        );
-        assert_eq!(tools[0].parameters["properties"]["a"]["type"], "integer");
+        if stream.budget == BudgetPhase::Finalizing {
+            assert!(tools.is_empty())
+        } else {
+            assert_eq!(
+                tools.iter().map(|d| d.name).collect::<Vec<_>>(),
+                ["add", "ask", "deny"]
+            );
+            assert_eq!(tools[0].parameters["properties"]["a"]["type"], "integer");
+        }
         let mut r = Response::default();
         match m.last().unwrap() {
             Message::User(s) => match s.as_str() {
@@ -201,7 +205,9 @@ async fn protocol_and_budget() {
         let (mut rt, log) = setup(1);
         let (_, o) = drain(rt.start(input.into()).unwrap()).await;
         if input == "limit" {
-            assert_eq!(o, Outcome::Limit)
+            assert_eq!(o, Outcome::Limit);
+            assert!(log.0.lock().unwrap().is_empty());
+            assert_eq!(rt.records()[0].calls[0].status, CallStatus::NotStarted);
         } else {
             assert!(matches!(o, Outcome::Failed(_)));
             assert!(log.0.lock().unwrap().is_empty())
@@ -352,4 +358,45 @@ async fn cancellation_preserves_each_call_in_a_batch() {
         drain(rt.start("chat".into()).unwrap()).await.1,
         Outcome::Completed
     );
+}
+
+#[tokio::test]
+async fn cancel_during_final_answer_preserves_prior_tool_facts() {
+    struct Paused;
+    impl Provider for Paused {
+        async fn generate(
+            &self,
+            _: &[Message],
+            tools: &[&Definition],
+            stream: Stream<'_>,
+        ) -> Result<Response, String> {
+            if stream.budget == BudgetPhase::Finalizing {
+                assert!(tools.is_empty());
+                stream.text("partial").await?;
+                return std::future::pending().await;
+            }
+            let mut r = Response::default();
+            r.fragment(0, Some("a"), "add", r#"{"a":2,"b":3}"#)?;
+            Ok(r)
+        }
+    }
+    let mut tools = Registry::default();
+    tools.register(Add("add", Log::default())).unwrap();
+    let mut rt = AgentRuntime::new(Paused, tools, Policy, 2);
+    let mut t = rt.start("go".into()).unwrap();
+    timeout(Duration::from_secs(2), async {
+        loop {
+            let update = t.events.recv().await.unwrap();
+            if matches!(update.event, Event::Delta(_)) {
+                assert_eq!(update.step, 2);
+                break;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert!(rt.cancel(t.id));
+    assert_eq!(drain(t).await.1, Outcome::Cancelled);
+    assert_eq!(rt.records()[0].calls[0].status, CallStatus::Succeeded);
+    assert_eq!(rt.phase(), Phase::Idle);
 }

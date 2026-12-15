@@ -47,3 +47,7 @@ Chat 将同步 TUI 连接到 Tokio 回合。默认和模拟模式传入空工具
 OpenAI 适配器按 index 拼接调用，要求 finish_reason 为 tool_calls 且收到 [DONE]，之后由内核校验 ID、解析参数、依次执行。工具返回值以 tool_call_id 关联。工具参数先反序列化并补全默认值，再从同一份参数生成策略与展示所用的 JSON。发往模型的 Assistant 保留原调用。
 
 Unix 工作区持有启动目录描述符。路径逐级使用 openat 和 NOFOLLOW 打开，阻塞文件操作放入 spawn_blocking。取消后已调度的读取可能继续完成，但结果不会触发后续请求。此边界不隔离挂载点和硬链接。
+
+## M3.2.5 · 步骤预算
+
+TurnRunner 根据剩余请求数设置 BudgetPhase。工具模式最后一步传空工具表，OpenAI 适配器省略 tools 并在本次系统消息中提示总结。若仍收到有效调用，内核登记 NotStarted，返回 Limit，不执行、不提交本轮上下文。预算阶段与运行状态 Phase 独立。纯聊天不注入预算提示。

@@ -113,7 +113,7 @@ fn cancel_discards_buffered_updates() {
     let mut chat = Chat::new(Provider::Mock).unwrap();
     chat.start("one".into());
     thread::sleep(Duration::from_millis(90));
-    chat.cancel();
+    assert!(chat.cancel());
     assert!(chat.poll().is_none());
 }
 
@@ -149,7 +149,7 @@ data: [DONE]
     assert_eq!(m[3]["tool_call_id"], "a");
     assert_eq!(m[3]["content"], "demo.rs");
     assert_eq!(m[4]["tool_call_id"], "b");
-    assert_eq!(m[4]["content"], "2: 示例\n[truncated]");
+    assert_eq!(m[4]["content"], "2: 示例\n[truncated] next start_line=3");
     assert_eq!(requests[2]["messages"][5]["content"], "你好");
 }
 
@@ -198,4 +198,57 @@ data: [DONE]
         }
     }
     server.join().unwrap();
+}
+
+#[test]
+fn completed_turn_survives_cancel_before_first_poll() {
+    let (mut chat, server) = server(vec![OK, OK]);
+    chat.start("first".into());
+    let start = Instant::now();
+    while chat.phase() != ragent_core::agent::Phase::Idle {
+        assert!(start.elapsed() < Duration::from_secs(5));
+        thread::yield_now();
+    }
+    assert!(!chat.cancel());
+    assert!(matches!(chat.poll(), Some(Update::Text(s)) if s=="你好"));
+    assert!(
+        matches!(chat.poll(), Some(Update::Done(Some(u))) if u.prompt_tokens==7 && u.completion_tokens==2)
+    );
+    assert!(chat.poll().is_none());
+    turn(&mut chat, "next").unwrap();
+    let requests = server.join().unwrap();
+    assert_eq!(requests[1]["messages"][1]["content"], "你好");
+}
+
+#[cfg(unix)]
+#[test]
+fn read_ranges_match_schema_and_report_errors_by_file() {
+    let calls = r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"a","function":{"name":"read_file","arguments":"{\"path\":\"first.rs\",\"start_line\":0}"}},{"index":1,"id":"b","function":{"name":"read_file","arguments":"{\"path\":\"second.rs\",\"limit\":-1}"}},{"index":2,"id":"c","function":{"name":"read_file","arguments":"{\"path\":\"third.rs\",\"limit\":201}"}}]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":1,"completion_tokens":1}}
+
+data: [DONE]
+
+"#;
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("third.rs"), "x\n".repeat(201)).unwrap();
+    let (mut chat, server) = fixture(vec![calls, OK], |p| Chat::read_only(p, dir.path()).unwrap());
+    let text = run(&mut chat, "check", (8, 3)).unwrap();
+    assert!(text.contains("read_file first.rs — start_line=0"));
+    assert!(text.contains("read_file second.rs — limit=-1"));
+    assert!(text.contains("read_file third.rs (limit=201 capped at 200 lines)"));
+    let requests = server.join().unwrap();
+    let props = &requests[0]["tools"][1]["function"]["parameters"]["properties"];
+    assert_eq!(props["start_line"]["minimum"].as_f64(), Some(1.0));
+    assert_eq!(props["limit"]["minimum"].as_f64(), Some(1.0));
+    assert_eq!(props["limit"]["maximum"].as_f64(), Some(200.0));
+    let m = &requests[1]["messages"];
+    assert!(m[3]["content"].as_str().unwrap().contains("start_line=0"));
+    assert!(
+        m[4]["content"]
+            .as_str()
+            .unwrap()
+            .contains("limit=-1 must be in 1..=200")
+    );
+    let result = m[5]["content"].as_str().unwrap();
+    assert!(result.starts_with("[limit=201 capped at 200 lines]"));
+    assert!(result.ends_with("200: x\n[truncated] next start_line=201"));
 }

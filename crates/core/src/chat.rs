@@ -245,6 +245,7 @@ pub struct Chat {
     runtime: Runtime,
     usage: Option<Usage>,
     reported_steps: usize,
+    calls: Vec<agent::Call>,
 }
 impl Chat {
     pub fn new(provider: Provider) -> std::io::Result<Self> {
@@ -265,25 +266,43 @@ impl Chat {
             agent: agent::AgentRuntime::new(provider, tools, ReadOnly, 8),
             usage: None,
             reported_steps: 0,
+            calls: vec![],
             runtime: tokio::runtime::Builder::new_multi_thread()
                 .worker_threads(2)
                 .enable_all()
                 .build()?,
         })
     }
-    pub fn cancel(&mut self) {
-        self.pending = None;
-        self.start_error = None;
-        if let Some(turn) = self.active.take() {
-            self.agent.cancel(turn.id);
+    /// The runtime can be idle while its last updates are still queued for the UI.
+    pub fn phase(&self) -> agent::Phase {
+        self.agent.phase()
+    }
+    /// A rejected cancellation leaves buffered terminal events available to poll.
+    pub fn cancel(&mut self) -> bool {
+        if self.pending.take().is_some() {
+            return true;
         }
+        if let Some(turn) = &self.active
+            && self.agent.cancel(turn.id)
+        {
+            self.active = None;
+            self.calls.clear();
+            return true;
+        }
+        false
+    }
+    fn discard(&mut self) {
+        self.cancel();
+        self.active = None;
+        self.start_error = None;
+        self.calls.clear();
     }
     pub fn reset(&mut self) {
-        self.cancel();
+        self.discard();
         self.agent.reset();
     }
     pub fn start(&mut self, input: String) {
-        self.cancel();
+        self.discard();
         self.usage = None;
         self.reported_steps = 0;
         self.pending = Some(input);
@@ -322,16 +341,35 @@ impl Chat {
                     total.completion_tokens =
                         total.completion_tokens.saturating_add(u.completion_tokens);
                 }
+                Event::Message(Message::Assistant { calls, .. }) => self.calls = calls,
                 Event::Executing(call) => {
                     let args: Value = serde_json::from_str(&call.arguments).unwrap_or_default();
                     let path = args["path"].as_str().unwrap_or(".");
-                    return Some(Update::Text(format!("\n· {} {path}\n", call.name)));
+                    let note = match args["limit"].as_u64() {
+                        Some(n) if call.name == "read_file" && n > 200 => {
+                            format!(" (limit={n} capped at 200 lines)")
+                        }
+                        _ => String::new(),
+                    };
+                    return Some(Update::Text(format!("\n· {} {path}{note}\n", call.name)));
                 }
-                Event::Message(Message::Tool { result: Err(e), .. }) => {
-                    return Some(Update::Text(format!("· {e}\n")));
+                Event::Message(Message::Tool { result: Err(e), id }) => {
+                    let label = self
+                        .calls
+                        .iter()
+                        .find(|c| c.id == id)
+                        .map(|c| {
+                            let args: Value =
+                                serde_json::from_str(&c.arguments).unwrap_or_default();
+                            let path = args["path"].as_str().unwrap_or("?");
+                            format!("{} {path}", c.name)
+                        })
+                        .unwrap_or_else(|| "tool".into());
+                    return Some(Update::Text(format!("· {label} — {e}\n")));
                 }
                 Event::Finished(outcome) => {
                     self.active = None;
+                    self.calls.clear();
                     return Some(match outcome {
                         Outcome::Completed => {
                             Update::Done(self.usage.filter(|_| self.reported_steps == update.step))

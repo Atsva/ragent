@@ -7,3 +7,4 @@
 - 修改启动方式或用户可见行为时同步更新 README。
 
 - 遵循 [开发流程](CONTRIBUTING.md)。修改内核前核对 [设计决策](docs/decisions.md) 和对应里程碑的验收条件。
+- 接续实机反馈时先查 GitHub Issues 和对应里程碑，在实现 PR 中关联验收项，按 CONTRIBUTING.md 记录验证结果。

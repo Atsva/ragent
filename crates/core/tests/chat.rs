@@ -14,9 +14,10 @@ fn server(responses: Vec<&'static str>) -> (Chat, thread::JoinHandle<Vec<Value>>
 }
 
 fn fixture(
-    responses: Vec<&'static str>,
+    responses: Vec<impl Into<String>>,
     make: impl FnOnce(Provider) -> Chat,
 ) -> (Chat, thread::JoinHandle<Vec<Value>>) {
+    let responses: Vec<String> = responses.into_iter().map(Into::into).collect();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let base = format!("http://{}/v1/", listener.local_addr().unwrap());
     let chat = make(Provider::openai(&base, "test", Some("fixture".into()), true).unwrap());
@@ -62,12 +63,25 @@ fn turn(chat: &mut Chat, input: &str) -> Result<String, String> {
     run(chat, input, (7, 2))
 }
 fn run(chat: &mut Chat, input: &str, tokens: (u64, u64)) -> Result<String, String> {
+    collect(chat, input, tokens, &mut vec![])
+}
+fn collect(
+    chat: &mut Chat,
+    input: &str,
+    tokens: (u64, u64),
+    events: &mut Vec<Update>,
+) -> Result<String, String> {
     chat.start(input.into());
     let start = Instant::now();
     let mut reply = String::new();
     while start.elapsed() < Duration::from_secs(5) {
         match chat.poll() {
-            Some(Update::Text(s)) => reply.push_str(&s),
+            Some(Update::Text(s)) => {
+                reply.push_str(&s);
+                events.push(Update::Text(s));
+            }
+            Some(u @ Update::Activity(_)) => events.push(u),
+            Some(Update::Cancelled) => panic!("unexpected cancellation"),
             Some(Update::Done(usage)) => {
                 let u = usage.unwrap();
                 assert_eq!((u.prompt_tokens, u.completion_tokens), tokens);
@@ -114,6 +128,14 @@ fn cancel_discards_buffered_updates() {
     chat.start("one".into());
     thread::sleep(Duration::from_millis(90));
     assert!(chat.cancel());
+    let start = Instant::now();
+    loop {
+        match chat.poll() {
+            Some(Update::Cancelled) => break,
+            None if start.elapsed() < Duration::from_secs(2) => thread::yield_now(),
+            _ => panic!("expected cancellation without buffered text"),
+        }
+    }
     assert!(chat.poll().is_none());
 }
 
@@ -139,8 +161,35 @@ data: [DONE]
     let (mut chat, server) = fixture(vec![TOOLS, OK, OK], |p| {
         Chat::read_only(p, dir.path()).unwrap()
     });
-    let text = run(&mut chat, "check", (15, 5)).unwrap();
-    assert_eq!(text, "检查\n· list_dir .\n\n· read_file demo.rs\n你好");
+    let mut events = vec![];
+    assert_eq!(
+        collect(&mut chat, "check", (15, 5), &mut events).unwrap(),
+        "检查你好"
+    );
+    let [
+        Update::Text(before),
+        Update::Activity(a),
+        Update::Activity(b),
+        Update::Text(after),
+    ] = events.as_slice()
+    else {
+        panic!("incorrect order")
+    };
+    assert_eq!((before.as_str(), after.as_str()), ("检查", "你好"));
+    assert_eq!(
+        (a.turn, a.step, a.id.as_str(), a.name.as_str()),
+        (b.turn, 1, "a", "list_dir")
+    );
+    assert_eq!(
+        (
+            b.step,
+            b.id.as_str(),
+            b.path.as_str(),
+            b.start_line,
+            b.limit
+        ),
+        (1, "b", "demo.rs", Some(2), Some(1))
+    );
     turn(&mut chat, "more").unwrap();
     let requests = server.join().unwrap();
     assert_eq!(requests[0]["tools"][1]["function"]["name"], "read_file");
@@ -233,10 +282,26 @@ data: [DONE]
     let (mut chat, server) = fixture(vec![calls, OK], |p| {
         Chat::read_only_with_budget(p, dir.path(), 2.try_into().unwrap()).unwrap()
     });
-    let text = run(&mut chat, "check", (8, 3)).unwrap();
-    assert!(text.contains("read_file first.rs — start_line=0"));
-    assert!(text.contains("read_file second.rs — limit=-1"));
-    assert!(text.contains("read_file third.rs (limit=201 capped at 200 lines)"));
+    use ragent_core::agent::CallStatus;
+    let mut events = vec![];
+    assert_eq!(
+        collect(&mut chat, "check", (8, 3), &mut events).unwrap(),
+        "你好"
+    );
+    let [
+        Update::Activity(a),
+        Update::Activity(b),
+        Update::Activity(c),
+        Update::Text(_),
+    ] = events.as_slice()
+    else {
+        panic!("incorrect results")
+    };
+    assert_eq!(a.status, CallStatus::Rejected);
+    assert_eq!(a.path, "first.rs");
+    assert!(a.error.as_ref().unwrap().contains("start_line=0"));
+    assert!(b.error.as_ref().unwrap().contains("limit=-1"));
+    assert_eq!((c.status, c.limit), (CallStatus::Succeeded, Some(201)));
     let requests = server.join().unwrap();
     let props = &requests[0]["tools"][1]["function"]["parameters"]["properties"];
     assert_eq!(props["start_line"]["minimum"].as_f64(), Some(1.0));
@@ -276,8 +341,7 @@ fn budget_reserves_last_request_and_does_not_leak_instructions() {
         Chat::read_only_with_budget(p, dir.path(), 4.try_into().unwrap()).unwrap()
     });
     let text = run(&mut chat, "explore", (10, 5)).unwrap();
-    assert_eq!(text.matches("list_dir").count(), 3);
-    assert!(text.ends_with("你好"));
+    assert_eq!(text, "你好");
     turn(&mut chat, "early answer").unwrap();
     let r = server.join().unwrap();
     for (i, req) in r.iter().enumerate() {
@@ -334,4 +398,49 @@ fn final_answer_counts_only_current_turn_results() {
         assert!(prompt.contains("matching tool results"));
         assert!(prompt.contains("unfinished due to the step budget"));
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn cancel_backpressured_batch_recovers_all_ids_once() {
+    use ragent_core::agent::CallStatus;
+    use serde_json::json;
+    let calls:Vec<_>=(0..16).map(|i|json!({"index":i,"id":format!("call{i}"),"function":{"name":"list_dir","arguments":"{}"}})).collect();
+    let data = json!({"choices":[{"delta":{"tool_calls":calls},"finish_reason":"tool_calls"}]});
+    let dir = tempfile::tempdir().unwrap();
+    let (mut chat, server) = fixture(vec![format!("data: {data}\n\ndata: [DONE]\n\n")], |p| {
+        Chat::read_only(p, dir.path()).unwrap()
+    });
+    chat.start("batch".into());
+    server.join().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut statuses = vec![];
+    while statuses.is_empty() {
+        assert!(Instant::now() < deadline);
+        if let Some(Update::Activity(a)) = chat.poll() {
+            assert_eq!(a.id, "call0");
+            statuses.push(a.status);
+        }
+        thread::yield_now();
+    }
+    // Two events per call cannot fit in the queue while the consumer is paused.
+    thread::sleep(Duration::from_millis(50));
+    assert!(chat.cancel());
+    assert!(!chat.cancel());
+    loop {
+        assert!(Instant::now() < deadline);
+        match chat.poll() {
+            Some(Update::Activity(a)) => {
+                assert_eq!(a.id, format!("call{}", statuses.len()));
+                statuses.push(a.status);
+            }
+            Some(Update::Cancelled) => break,
+            None => thread::yield_now(),
+            _ => panic!("unexpected update"),
+        }
+    }
+    assert_eq!(statuses.len(), 16);
+    assert_eq!(statuses[0], CallStatus::Succeeded);
+    assert_eq!(statuses[15], CallStatus::NotStarted);
+    assert!(chat.poll().is_none());
 }

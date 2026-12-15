@@ -153,6 +153,40 @@ impl<P: Provider, A: PermissionPolicy> AgentRuntime<P, A> {
     pub fn records(&self) -> Vec<Record> {
         self.session.lock().unwrap().records.clone()
     }
+    pub(crate) fn tool_names(&self) -> Vec<&'static str> {
+        self.services
+            .tools
+            .definitions()
+            .iter()
+            .map(|d| d.name)
+            .collect()
+    }
+    // Avoid cloning file contents or records from previous turns.
+    pub(crate) fn remaining_calls(
+        &self,
+        turn: u64,
+        delivered: &std::collections::HashSet<(usize, String)>,
+    ) -> Vec<(CallRecord, Call)> {
+        let session = self.session.lock().unwrap();
+        let Some(record) = session.records.last().filter(|r| r.turn == turn) else {
+            return vec![];
+        };
+        let calls = record
+            .messages
+            .iter()
+            .filter_map(|m| match m {
+                Message::Assistant { calls, .. } => Some(calls.iter()),
+                _ => None,
+            })
+            .flatten();
+        record
+            .calls
+            .iter()
+            .zip(calls)
+            .filter(|(r, _)| !delivered.contains(&(r.step, r.id.clone())))
+            .map(|(r, c)| (r.clone(), c.clone()))
+            .collect()
+    }
     pub fn phase(&self) -> Phase {
         self.session.lock().unwrap().phase
     }

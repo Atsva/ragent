@@ -1,3 +1,4 @@
+mod activity;
 mod editor;
 mod markdown;
 use crossterm::{cursor, queue, style, terminal};
@@ -21,7 +22,7 @@ use std::{
 };
 
 const UNKNOWN_COMMAND: &str = "Unknown command · /help";
-const HELP: &str = "Enter send · Ctrl+J newline · Esc stop · Ctrl+D exit\n↑↓ history · Ctrl+R search · Tab complete · @ files\nCtrl+A/E home/end · Ctrl+U/K erase · Ctrl+W delete word";
+const HELP: &str = "Enter send · Ctrl+J newline · Esc stop · Ctrl+D exit\n↑↓ history · Ctrl+R search · Tab complete · @ files\nCtrl+A/E home/end · Ctrl+U/K erase · Ctrl+W delete word\n/tools available tools · /trace last turn";
 fn clean(s: &str) -> String {
     s.replace("\r\n", "\n")
         .replace('\r', "\n")
@@ -36,6 +37,8 @@ struct App {
     chat: Option<Chat>,
     model: String,
     partial: String,
+    trace: Vec<ragent_core::chat::Activity>,
+    committed: usize,
     usage: String,
     edit: Editor,
     state: State,
@@ -65,11 +68,13 @@ impl App {
                 .cloned()
                 .collect()
         } else if s.starts_with('/') {
-            ["/help", "/new", "/history", "/clear", "/exit"]
-                .into_iter()
-                .filter(|c| c.starts_with(s))
-                .map(String::from)
-                .collect()
+            [
+                "/help", "/new", "/history", "/clear", "/exit", "/tools", "/trace",
+            ]
+            .into_iter()
+            .filter(|c| c.starts_with(s))
+            .map(String::from)
+            .collect()
         } else if let Some(path) = s
             .split_whitespace()
             .last()
@@ -146,7 +151,18 @@ impl App {
     fn tick(&mut self) {
         for _ in 0..128 {
             match self.chat.as_mut().and_then(Chat::poll) {
-                Some(Update::Text(delta)) => self.partial.push_str(&clean(&delta)),
+                Some(Update::Activity(a)) => self.activity(a),
+                Some(Update::Cancelled) => {
+                    self.finish(true);
+                    break;
+                }
+                Some(Update::Text(delta)) => {
+                    let delta = clean(&delta);
+                    if !delta.is_empty() {
+                        self.flush_activity();
+                        self.partial.push_str(&delta);
+                    }
+                }
                 Some(Update::Done(usage)) => {
                     self.usage = usage
                         .map(|u| format!(" · {} in / {} out", u.prompt_tokens, u.completion_tokens))
@@ -164,14 +180,16 @@ impl App {
         }
     }
     fn stop(&mut self, cancel: bool) {
-        if cancel
-            && let Some(chat) = &mut self.chat
-            && !chat.cancel()
-        {
-            // Completion won the race. Render the queued reply and its actual outcome.
+        if cancel && let Some(chat) = &mut self.chat {
+            // Drain through Finished, even if completion won the race.
+            chat.cancel();
             self.tick();
             return;
         }
+        self.finish(cancel);
+    }
+    fn finish(&mut self, cancel: bool) {
+        self.flush_activity();
         if self
             .state
             .handle(if cancel {
@@ -206,6 +224,15 @@ impl App {
         match s.trim() {
             "/exit" => return true,
             "/help" => self.log.push(HELP.into()),
+            "/tools" => {
+                let names = self.chat.as_ref().map(Chat::tool_names).unwrap_or_default();
+                self.log.push(if names.is_empty() {
+                    "No tools enabled".into()
+                } else {
+                    format!("Available tools · {}", names.join(", "))
+                });
+            }
+            "/trace" => self.show_trace(),
             "/history" => {
                 self.clear = true;
                 self.transcript.append(&mut self.log);
@@ -216,6 +243,8 @@ impl App {
                 if let Some(chat) = &mut self.chat {
                     chat.reset();
                 }
+                self.trace.clear();
+                self.committed = 0;
                 self.usage.clear();
                 self.history.clear();
                 self.log.clear();
@@ -230,6 +259,8 @@ impl App {
                 if let Some(chat) = &mut self.chat {
                     chat.start(s.clone());
                 }
+                self.trace.clear();
+                self.committed = 0;
                 self.usage.clear();
                 self.history.push(s);
                 self.index += 1;
@@ -369,7 +400,8 @@ fn message_lines(msg: &str, mint: Style) -> Vec<Line<'static>> {
     }
     let style = if msg.starts_with("❯ ") || msg.starts_with("ragent ") {
         mint
-    } else if matches!(msg, HELP | UNKNOWN_COMMAND | "New session") {
+    } else if msg.starts_with(['✓', '·']) || matches!(msg, HELP | UNKNOWN_COMMAND | "New session")
+    {
         Style::default().dim()
     } else {
         Style::default()
@@ -498,7 +530,11 @@ fn render(
         if height >= 7 && t.stream.lines.is_empty() {
             lines.push(Line::default());
         }
-        let preview = wrap(&t.stream.preview(&a.partial, mint), width);
+        let preview = if a.committed < a.trace.len() {
+            a.recent().map(|s| Line::styled(s, dim)).collect()
+        } else {
+            wrap(&t.stream.preview(&a.partial, mint), width)
+        };
         let n = height.saturating_sub(5 + lines.len());
         lines.extend(
             preview

@@ -577,3 +577,37 @@ fn failed_request_keeps_known_step_but_no_total() {
     assert!(report.total().is_none());
     server.join().unwrap();
 }
+
+#[cfg(unix)]
+#[test]
+fn length_finish_preserves_last_usage_without_committing_turn() {
+    let truncated = r#"data: {"choices":[{"delta":{"content":"partial"},"finish_reason":"length"}]}
+
+data: {"choices":[],"usage":{"prompt_tokens":8,"completion_tokens":2}}
+
+data: {"choices":[],"usage":{"prompt_tokens":9,"completion_tokens":5}}
+
+data: [DONE]
+
+"#;
+    let dir = tempfile::tempdir().unwrap();
+    let (mut chat, server) = fixture(vec![TOOL_STEP, truncated, OK], |p| {
+        Chat::read_only(p, dir.path()).unwrap()
+    });
+    assert_eq!(
+        turn(&mut chat, "explore").unwrap_err(),
+        "Incomplete model response"
+    );
+    let report = chat.usage();
+    assert_eq!(report.steps().len(), 2);
+    assert_eq!(report.steps()[0].unwrap().prompt_tokens, 1);
+    let last = report.steps()[1].unwrap();
+    assert_eq!((last.prompt_tokens, last.completion_tokens), (9, 5));
+    assert!(report.total().is_none());
+    assert_eq!(turn(&mut chat, "retry").unwrap(), "你好");
+    let requests = server.join().unwrap();
+    let messages = requests[2]["messages"].as_array().unwrap();
+    assert_eq!(messages.len(), 2);
+    assert_eq!(messages[0]["role"], "system");
+    assert_eq!(messages[1]["content"], "retry");
+}

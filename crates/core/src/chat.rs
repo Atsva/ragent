@@ -302,12 +302,12 @@ impl agent::Provider for Provider {
         while let Some(event) = events.next().await {
             let data = event.map_err(|_| "Stream interrupted or invalid SSE")?.data;
             if data.trim() == "[DONE]" {
+                if let Some(u) = usage {
+                    stream.usage(u).await?;
+                }
                 match (has_calls, finish.as_deref()) {
                     (true, Some("tool_calls")) | (false, None | Some("stop")) => {}
                     _ => return Err("Incomplete model response".into()),
-                }
-                if let Some(u) = usage {
-                    stream.usage(u).await?;
                 }
                 return Ok(reply);
             }

@@ -2,6 +2,12 @@ use super::{App, Diagnostic, clean};
 use ragent_core::chat::{ReadKind, Usage, read_kinds};
 use ragent_core::{agent::CallStatus, chat::Activity};
 
+fn read_summary(first: usize, repeats: usize, retries: usize) -> String {
+    let repeat = if repeats == 1 { "repeat" } else { "repeats" };
+    let retry = if retries == 1 { "retry" } else { "retries" };
+    format!("Reads · {first} distinct · {repeats} {repeat} · {retries} {retry}")
+}
+
 fn detail(a: &Activity) -> String {
     let status = match a.status {
         CallStatus::Succeeded => "✓",
@@ -110,9 +116,7 @@ impl App {
             }
         }
         if first > 0 {
-            lines.push(format!(
-                "Reads · {first} distinct · {repeats} repeats · {retries} retries"
-            ));
+            lines.push(read_summary(first, repeats, retries));
         }
         lines
     }
@@ -146,6 +150,20 @@ impl App {
 mod tests {
     use super::*;
     use CallStatus::*;
+
+    #[test]
+    fn read_summary_pluralizes_counts_independently() {
+        for (repeats, retries, expected) in [
+            (0, 0, "0 repeats · 0 retries"),
+            (1, 2, "1 repeat · 2 retries"),
+            (2, 1, "2 repeats · 1 retry"),
+        ] {
+            assert_eq!(
+                read_summary(3, repeats, retries),
+                format!("Reads · 3 distinct · {expected}")
+            );
+        }
+    }
 
     fn sample(i: usize, status: CallStatus) -> Activity {
         let read = i % 2 == 1;

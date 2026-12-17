@@ -53,6 +53,9 @@ fn completion_allows_another_turn() {
     assert_eq!(state.handle(Command::Finish), None);
     assert_eq!(state.handle(Command::Start), Some(Event::Started));
 }
+/// Maximum effective line count per workspace read.
+pub const READ_LIMIT: i64 = 200;
+
 pub mod agent;
 pub mod chat;
 #[cfg(unix)]

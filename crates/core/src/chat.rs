@@ -1,4 +1,5 @@
 //! One channel per turn. Dropping the receiver isolates cancelled requests.
+use crate::READ_LIMIT;
 use crate::agent::{self, Event, Message, Outcome, Registry, Response};
 pub use agent::Usage;
 use agent::{BudgetPhase, CallStatus};
@@ -91,6 +92,63 @@ impl Activity {
         }
     }
 }
+/// Server counts only. Missing steps and incomplete turns have no exact total.
+#[derive(Default)]
+pub struct TurnUsage {
+    steps: Vec<Option<Usage>>,
+    completed: bool,
+}
+impl TurnUsage {
+    pub fn steps(&self) -> &[Option<Usage>] {
+        &self.steps
+    }
+    pub fn total(&self) -> Option<Usage> {
+        if !self.completed || self.steps.is_empty() {
+            return None;
+        }
+        self.steps.iter().try_fold(Usage::default(), |sum, step| {
+            let u = step.as_ref()?;
+            Some(Usage {
+                prompt_tokens: sum.prompt_tokens.checked_add(u.prompt_tokens)?,
+                completion_tokens: sum.completion_tokens.checked_add(u.completion_tokens)?,
+            })
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReadKind {
+    First,
+    Repeat,
+    Retry,
+}
+
+/// Classify a single turn's activities without retaining paths or changing execution.
+pub fn read_kinds(items: &[Activity]) -> impl Iterator<Item = Option<ReadKind>> + '_ {
+    let mut previous = HashMap::new();
+    items.iter().map(move |a| {
+        if a.name != "read_file" || !matches!(a.status, CallStatus::Succeeded | CallStatus::Failed)
+        {
+            return None;
+        }
+        // Recovery can supply original arguments instead of the prepared path.
+        let key = (
+            a.turn,
+            std::path::Path::new(&a.path)
+                .components()
+                .filter(|c| !matches!(c, std::path::Component::CurDir))
+                .collect::<std::path::PathBuf>(),
+            a.start_line?,
+            a.limit?.min(READ_LIMIT),
+        );
+        Some(match previous.insert(key, a.status) {
+            None => ReadKind::First,
+            Some(CallStatus::Failed) => ReadKind::Retry,
+            Some(_) => ReadKind::Repeat,
+        })
+    })
+}
+
 pub enum Update {
     Activity(Activity),
     Cancelled,
@@ -332,8 +390,7 @@ pub struct Chat {
     start_error: Option<String>,
     agent: agent::AgentRuntime<Provider, ReadOnly>,
     runtime: Runtime,
-    usage: Option<Usage>,
-    reported_steps: usize,
+    usage: TurnUsage,
     calls: HashMap<String, agent::Call>,
     executing: Option<agent::Call>,
     delivered: HashSet<(usize, String)>,
@@ -370,8 +427,7 @@ impl Chat {
             pending: None,
             start_error: None,
             agent: agent::AgentRuntime::new(provider, tools, ReadOnly, max_steps.get()),
-            usage: None,
-            reported_steps: 0,
+            usage: TurnUsage::default(),
             calls: HashMap::new(),
             executing: None,
             delivered: HashSet::new(),
@@ -404,7 +460,11 @@ impl Chat {
         }
         false
     }
+    pub fn usage(&self) -> &TurnUsage {
+        &self.usage
+    }
     fn discard(&mut self) {
+        self.usage = TurnUsage::default();
         self.cancel();
         self.active = None;
         self.start_error = None;
@@ -420,8 +480,6 @@ impl Chat {
     }
     pub fn start(&mut self, input: String) {
         self.discard();
-        self.usage = None;
-        self.reported_steps = 0;
         self.pending = Some(input);
         self.try_start();
     }
@@ -454,13 +512,8 @@ impl Chat {
             };
             match update.event {
                 Event::Delta(s) if !self.cancelling => return Some(Update::Text(s)),
-                Event::Usage(u) => {
-                    self.reported_steps += 1;
-                    let total = self.usage.get_or_insert_default();
-                    total.prompt_tokens = total.prompt_tokens.saturating_add(u.prompt_tokens);
-                    total.completion_tokens =
-                        total.completion_tokens.saturating_add(u.completion_tokens);
-                }
+                Event::Generating => self.usage.steps.resize(update.step, None),
+                Event::Usage(u) => self.usage.steps[update.step - 1] = Some(u),
                 Event::Message(Message::Assistant { calls, .. }) => {
                     self.calls = calls.into_iter().map(|c| (c.id.clone(), c)).collect()
                 }
@@ -486,6 +539,8 @@ impl Chat {
                 }
                 Event::Finished(outcome) => {
                     self.active = None;
+                    self.usage.steps.resize(update.step, None);
+                    self.usage.completed = outcome == Outcome::Completed;
                     self.calls.clear();
                     for (record, call, error) in
                         self.agent.remaining_calls(update.turn, &self.delivered)
@@ -499,9 +554,7 @@ impl Chat {
                         )));
                     }
                     self.tail.push_back(match outcome {
-                        Outcome::Completed => {
-                            Update::Done(self.usage.filter(|_| self.reported_steps == update.step))
-                        }
+                        Outcome::Completed => Update::Done(self.usage.total()),
                         Outcome::Failed(e) => Update::Error(e),
                         Outcome::Cancelled => Update::Cancelled,
                         Outcome::Limit => Update::Error(format!(

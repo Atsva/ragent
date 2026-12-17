@@ -240,6 +240,9 @@ data: [DONE]
         match chat.poll() {
             Some(Update::Done(usage)) => {
                 assert!(usage.is_none());
+                assert!(chat.usage().steps()[0].is_none());
+                assert_eq!(chat.usage().steps()[1].unwrap().prompt_tokens, 7);
+                assert!(chat.usage().total().is_none());
                 break;
             }
             Some(Update::Error(e)) => panic!("{e}"),
@@ -369,6 +372,8 @@ fn final_request_rejects_tools_and_keeps_next_turn_clean() {
             .unwrap_err()
             .contains("Step limit reached (1)")
     );
+    assert_eq!(chat.usage().steps()[0].unwrap().prompt_tokens, 1);
+    assert!(chat.usage().total().is_none());
     assert_eq!(turn(&mut chat, "retry").unwrap(), "你好");
     for req in server.join().unwrap() {
         assert!(req.get("tools").is_none());
@@ -439,6 +444,8 @@ fn cancel_backpressured_batch_recovers_all_ids_once() {
             _ => panic!("unexpected update"),
         }
     }
+    assert!(chat.usage().total().is_none());
+    assert_eq!(chat.usage().steps().len(), 1);
     assert_eq!(statuses.len(), 16);
     assert_eq!(statuses[0], CallStatus::Succeeded);
     assert_eq!(statuses[15], CallStatus::NotStarted);
@@ -483,4 +490,90 @@ fn cancel_recovers_rejection_reasons() {
     }
     assert_eq!(count, 16);
     assert!(chat.poll().is_none());
+}
+
+#[cfg(unix)]
+#[test]
+fn usage_per_request_and_read_observations_preserve_wire_results() {
+    use ragent_core::chat::{ReadKind::*, read_kinds};
+    use serde_json::json;
+    let args = [
+        json!({"path":"./a"}),
+        json!({"path":"a","start_line":1,"limit":120}),
+        json!({"path":"a","start_line":2}),
+        json!({"path":"a","limit":200}),
+        json!({"path":"a","limit":201}),
+        json!({"path":"missing"}),
+        json!({"path":"./missing"}),
+    ];
+    let calls:Vec<_>=args.iter().enumerate().map(|(i,arg)|json!({
+        "index":i,"id":format!("id{i}"),"function":{"name":"read_file","arguments":arg.to_string()}
+    })).collect();
+    let data = json!({"choices":[{"delta":{"tool_calls":calls},"finish_reason":"tool_calls"}]});
+    let usage = json!({"choices":[],"usage":{"prompt_tokens":12,"completion_tokens":3}});
+    let batch = format!("data: {data}\n\ndata: {usage}\n\ndata: {usage}\n\ndata: [DONE]\n\n");
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("a"), "one\ntwo").unwrap();
+    let (mut chat, server) = fixture(
+        vec![batch.clone(), OK.to_owned(), batch, OK.to_owned()],
+        |p| Chat::read_only(p, dir.path()).unwrap(),
+    );
+    for input in ["read", "again"] {
+        let mut events = vec![];
+        collect(&mut chat, input, (19, 5), &mut events).unwrap();
+        let activities: Vec<_> = events
+            .into_iter()
+            .filter_map(|u| match u {
+                Update::Activity(a) => Some(a),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            read_kinds(&activities).flatten().collect::<Vec<_>>(),
+            [First, Repeat, First, First, Repeat, First, Retry]
+        );
+        let steps: Vec<_> = chat
+            .usage()
+            .steps()
+            .iter()
+            .map(|s| s.map(|u| (u.prompt_tokens, u.completion_tokens)))
+            .collect();
+        assert_eq!(steps, [Some((12, 3)), Some((7, 2))]);
+    }
+    let requests = server.join().unwrap();
+    for req in [&requests[1], &requests[3]] {
+        let messages = req["messages"].as_array().unwrap();
+        let results = &messages[messages.len() - 7..];
+        for (i, result) in results.iter().enumerate() {
+            assert_eq!(result["tool_call_id"], format!("id{i}"));
+        }
+        assert_eq!(results[0]["content"], "1: one\n2: two\n");
+        assert_eq!(results[0]["content"], results[1]["content"]);
+        assert_eq!(results[2]["content"], "2: two\n");
+        assert_eq!(results[5]["content"], results[6]["content"]);
+        assert!(
+            results[6]["content"]
+                .as_str()
+                .unwrap()
+                .starts_with("Error:")
+        );
+    }
+    chat.reset();
+    assert!(chat.usage().steps().is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn failed_request_keeps_known_step_but_no_total() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut chat, server) = fixture(vec![TOOL_STEP, "data: invalid\n\n"], |p| {
+        Chat::read_only(p, dir.path()).unwrap()
+    });
+    assert!(turn(&mut chat, "explore").is_err());
+    let report = chat.usage();
+    assert_eq!(report.steps().len(), 2);
+    assert_eq!(report.steps()[0].unwrap().prompt_tokens, 1);
+    assert!(report.steps()[1].is_none());
+    assert!(report.total().is_none());
+    server.join().unwrap();
 }

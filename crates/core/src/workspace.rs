@@ -10,6 +10,8 @@ use std::{
     sync::Arc,
 };
 
+pub mod edit;
+
 const MAX_BYTES: usize = 16384;
 pub fn registry(root: &Path) -> Result<Registry, String> {
     let root = Arc::new(File::open(root).map_err(|_| "cannot open workspace")?);
@@ -183,40 +185,42 @@ impl Tool for ReadFile {
             if text.len() > MAX as usize || text.contains('\0') {
                 return Err("binary or oversized file".into());
             }
-            let start = a.start_line as usize;
-            let limit = a.limit.min(crate::READ_LIMIT) as usize;
-            let mut output = String::new();
-            if a.limit > crate::READ_LIMIT {
-                output.push_str(&format!("[limit={} capped at 200 lines]\n", a.limit));
-            }
-            for (offset, line) in text.lines().skip(start - 1).take(limit + 1).enumerate() {
-                let number = start + offset;
-                let prefix = format!("{number}: ");
-                if offset == limit || output.len() + prefix.len() + line.len() + 1 > MAX_BYTES - 64
-                {
-                    if offset == 0 {
-                        let note = format!(
-                            " [line {number} too long, preview only. Resume at start_line={}]",
-                            number + 1
-                        );
-                        let room = MAX_BYTES - output.len() - prefix.len() - note.len();
-                        output.push_str(&prefix);
-                        output.push_str(&line[..line.floor_char_boundary(room.min(line.len()))]);
-                        output.push_str(&note);
-                    } else {
-                        output.push_str(&format!("[truncated] next start_line={number}"));
-                    }
-                    break;
-                }
-                output.push_str(&prefix);
-                output.push_str(line);
-                output.push('\n');
-            }
-            Ok(output)
+            Ok(read_range(&text, a.start_line as usize, a.limit))
         })
         .await
         .map_err(|_| "read task failed")?
     }
+}
+
+fn read_range(text: &str, start: usize, requested: i64) -> String {
+    let limit = requested.min(crate::READ_LIMIT) as usize;
+    let mut output = String::new();
+    if requested > crate::READ_LIMIT {
+        output.push_str(&format!("[limit={} capped at 200 lines]\n", requested));
+    }
+    for (offset, line) in text.lines().skip(start - 1).take(limit + 1).enumerate() {
+        let number = start + offset;
+        let prefix = format!("{number}: ");
+        if offset == limit || output.len() + prefix.len() + line.len() + 1 > MAX_BYTES - 64 {
+            if offset == 0 {
+                let note = format!(
+                    " [line {number} too long, preview only. Resume at start_line={}]",
+                    number + 1
+                );
+                let room = MAX_BYTES - output.len() - prefix.len() - note.len();
+                output.push_str(&prefix);
+                output.push_str(&line[..line.floor_char_boundary(room.min(line.len()))]);
+                output.push_str(&note);
+            } else {
+                output.push_str(&format!("[truncated] next start_line={number}"));
+            }
+            break;
+        }
+        output.push_str(&prefix);
+        output.push_str(line);
+        output.push('\n');
+    }
+    output
 }
 
 #[cfg(test)]

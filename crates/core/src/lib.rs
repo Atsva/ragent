@@ -60,3 +60,5 @@ pub mod agent;
 pub mod chat;
 #[cfg(unix)]
 mod workspace;
+#[cfg(unix)]
+pub use workspace::edit;

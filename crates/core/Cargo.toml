@@ -15,6 +15,7 @@ schemars = "1"
 
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1", features = ["fs"] }
+sha2 = "0.10"
 
 [dev-dependencies]
 tempfile = "3"

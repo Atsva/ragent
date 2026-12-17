@@ -1,11 +1,12 @@
 //! One channel per turn. Dropping the receiver isolates cancelled requests.
 use crate::agent::{self, Event, Message, Outcome, Registry, Response};
-use agent::BudgetPhase;
 pub use agent::Usage;
+use agent::{BudgetPhase, CallStatus};
 use eventsource_stream::Eventsource;
 use futures_util::StreamExt;
 use reqwest::{Client, Url};
 use serde_json::{Value, json};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::{num::NonZeroUsize, time::Duration};
 
 use tokio::{runtime::Runtime, sync::mpsc};
@@ -38,7 +39,61 @@ fn wire(m: &Message) -> Value {
         }
     }
 }
+#[derive(Debug, Clone)]
+pub struct Activity {
+    pub turn: u64,
+    pub step: usize,
+    pub id: String,
+    pub name: String,
+    pub path: String,
+    pub start_line: Option<i64>,
+    pub limit: Option<i64>,
+    pub status: CallStatus,
+    pub error: Option<String>,
+}
+impl Activity {
+    fn new(
+        turn: u64,
+        step: usize,
+        call: agent::Call,
+        status: CallStatus,
+        error: Option<String>,
+    ) -> Self {
+        let args: Value = serde_json::from_str(&call.arguments).unwrap_or_default();
+        let range = |key: &str, default: i64| {
+            if call.name != "read_file" {
+                return None;
+            }
+            match args.as_object()?.get(key) {
+                Some(value) => value.as_i64(),
+                None if matches!(status, CallStatus::Succeeded | CallStatus::Failed) => {
+                    Some(default)
+                }
+                None => None,
+            }
+        };
+        let start_line = range("start_line", 1);
+        let limit = range("limit", 120);
+        let path = args["path"]
+            .as_str()
+            .unwrap_or(if call.name == "list_dir" { "." } else { "?" })
+            .to_owned();
+        Self {
+            turn,
+            step,
+            id: call.id,
+            name: call.name,
+            path,
+            start_line,
+            limit,
+            status,
+            error,
+        }
+    }
+}
 pub enum Update {
+    Activity(Activity),
+    Cancelled,
     Text(String),
     Done(Option<Usage>),
     Error(String),
@@ -279,7 +334,11 @@ pub struct Chat {
     runtime: Runtime,
     usage: Option<Usage>,
     reported_steps: usize,
-    calls: Vec<agent::Call>,
+    calls: HashMap<String, agent::Call>,
+    executing: Option<agent::Call>,
+    delivered: HashSet<(usize, String)>,
+    cancelling: bool,
+    tail: VecDeque<Update>,
 }
 impl Chat {
     pub fn new(provider: Provider) -> std::io::Result<Self> {
@@ -313,7 +372,11 @@ impl Chat {
             agent: agent::AgentRuntime::new(provider, tools, ReadOnly, max_steps.get()),
             usage: None,
             reported_steps: 0,
-            calls: vec![],
+            calls: HashMap::new(),
+            executing: None,
+            delivered: HashSet::new(),
+            cancelling: false,
+            tail: VecDeque::new(),
             runtime: tokio::runtime::Builder::new_multi_thread()
                 .worker_threads(2)
                 .enable_all()
@@ -324,16 +387,19 @@ impl Chat {
     pub fn phase(&self) -> agent::Phase {
         self.agent.phase()
     }
-    /// A rejected cancellation leaves buffered terminal events available to poll.
+    pub fn tool_names(&self) -> Vec<&'static str> {
+        self.agent.tool_names()
+    }
+    /// Keep polling until the terminal event to recover buffered tool outcomes.
     pub fn cancel(&mut self) -> bool {
         if self.pending.take().is_some() {
+            self.tail.push_back(Update::Cancelled);
             return true;
         }
         if let Some(turn) = &self.active
             && self.agent.cancel(turn.id)
         {
-            self.active = None;
-            self.calls.clear();
+            self.cancelling = true;
             return true;
         }
         false
@@ -342,6 +408,10 @@ impl Chat {
         self.cancel();
         self.active = None;
         self.start_error = None;
+        self.executing = None;
+        self.delivered.clear();
+        self.cancelling = false;
+        self.tail.clear();
         self.calls.clear();
     }
     pub fn reset(&mut self) {
@@ -365,6 +435,9 @@ impl Chat {
         }
     }
     pub fn poll(&mut self) -> Option<Update> {
+        if let Some(u) = self.tail.pop_front() {
+            return Some(u);
+        }
         self.try_start();
         if let Some(error) = self.start_error.take() {
             return Some(Update::Error(error));
@@ -380,7 +453,7 @@ impl Chat {
                 }
             };
             match update.event {
-                Event::Delta(s) => return Some(Update::Text(s)),
+                Event::Delta(s) if !self.cancelling => return Some(Update::Text(s)),
                 Event::Usage(u) => {
                     self.reported_steps += 1;
                     let total = self.usage.get_or_insert_default();
@@ -388,49 +461,91 @@ impl Chat {
                     total.completion_tokens =
                         total.completion_tokens.saturating_add(u.completion_tokens);
                 }
-                Event::Message(Message::Assistant { calls, .. }) => self.calls = calls,
-                Event::Executing(call) => {
-                    let args: Value = serde_json::from_str(&call.arguments).unwrap_or_default();
-                    let path = args["path"].as_str().unwrap_or(".");
-                    let note = match args["limit"].as_u64() {
-                        Some(n) if call.name == "read_file" && n > 200 => {
-                            format!(" (limit={n} capped at 200 lines)")
-                        }
-                        _ => String::new(),
-                    };
-                    return Some(Update::Text(format!("\n· {} {path}{note}\n", call.name)));
+                Event::Message(Message::Assistant { calls, .. }) => {
+                    self.calls = calls.into_iter().map(|c| (c.id.clone(), c)).collect()
                 }
-                Event::Message(Message::Tool { result: Err(e), id }) => {
-                    let label = self
-                        .calls
-                        .iter()
-                        .find(|c| c.id == id)
-                        .map(|c| {
-                            let args: Value =
-                                serde_json::from_str(&c.arguments).unwrap_or_default();
-                            let path = args["path"].as_str().unwrap_or("?");
-                            format!("{} {path}", c.name)
-                        })
-                        .unwrap_or_else(|| "tool".into());
-                    return Some(Update::Text(format!("· {label} — {e}\n")));
+                Event::Executing(call) => self.executing = Some(call),
+                Event::Message(Message::Tool { result, id }) => {
+                    // The runtime delivers each batch serially, including rejections.
+                    let original = self.calls.remove(&id).expect("tool result without call");
+
+                    let started = self.executing.take();
+                    let status = match (&result, &started) {
+                        (Ok(_), _) => CallStatus::Succeeded,
+                        (Err(_), Some(_)) => CallStatus::Failed,
+                        (Err(_), None) => CallStatus::Rejected,
+                    };
+                    self.delivered.insert((update.step, id));
+                    return Some(Update::Activity(Activity::new(
+                        update.turn,
+                        update.step,
+                        started.unwrap_or(original),
+                        status,
+                        result.err(),
+                    )));
                 }
                 Event::Finished(outcome) => {
                     self.active = None;
                     self.calls.clear();
-                    return Some(match outcome {
+                    for (record, call, error) in
+                        self.agent.remaining_calls(update.turn, &self.delivered)
+                    {
+                        self.tail.push_back(Update::Activity(Activity::new(
+                            update.turn,
+                            record.step,
+                            call,
+                            record.status,
+                            error,
+                        )));
+                    }
+                    self.tail.push_back(match outcome {
                         Outcome::Completed => {
                             Update::Done(self.usage.filter(|_| self.reported_steps == update.step))
                         }
                         Outcome::Failed(e) => Update::Error(e),
-                        Outcome::Cancelled => Update::Error("Cancelled".into()),
+                        Outcome::Cancelled => Update::Cancelled,
                         Outcome::Limit => Update::Error(format!(
                             "Step limit reached ({}). Model requested tools during final answer.",
                             update.step
                         )),
                     });
+                    return self.tail.pop_front();
                 }
                 _ => {}
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod activity_tests {
+    use super::*;
+    #[test]
+    fn invalid_ranges_do_not_fabricate_defaults() {
+        let activity = |args: &str, status| {
+            Activity::new(
+                1,
+                1,
+                agent::Call {
+                    name: "read_file".into(),
+                    arguments: args.into(),
+                    ..Default::default()
+                },
+                status,
+                None,
+            )
+        };
+        for status in [CallStatus::Rejected, CallStatus::NotStarted] {
+            for args in [
+                r#"{"path":"README.md","start_line":"6","limit":"5"}"#,
+                r#"{"start_line":null,"limit":false}"#,
+                "bad",
+            ] {
+                let a = activity(args, status);
+                assert_eq!((a.start_line, a.limit), (None, None));
+            }
+        }
+        let a = activity(r#"{"path":"a"}"#, CallStatus::Succeeded);
+        assert_eq!((a.start_line, a.limit), (Some(1), Some(120)));
     }
 }

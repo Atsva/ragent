@@ -10,9 +10,16 @@ fn detail(a: &Activity) -> String {
         CallStatus::NotStarted => "· not started",
     };
     let mut line = format!("{status} {} {}", a.name, a.path);
-    if let (Some(start), Some(limit)) = (a.start_line, a.limit) {
-        line.push_str(&format!(" · start={start} limit={limit}"));
-        if limit > 200 {
+    if a.name == "read_file" {
+        let field = |v: Option<i64>| v.map_or_else(|| "?".to_string(), |n| n.to_string());
+        line.push_str(&format!(
+            " · start={} limit={}",
+            field(a.start_line),
+            field(a.limit)
+        ));
+        if a.limit.is_some_and(|n| n > 200)
+            && matches!(a.status, CallStatus::Succeeded | CallStatus::Failed)
+        {
             line.push_str(" (cap 200)");
         }
     }
@@ -64,19 +71,23 @@ impl App {
             .rev()
             .map(detail)
     }
-    pub(super) fn show_trace(&mut self) {
-        if self.trace.is_empty() {
-            self.log.push("No tool activity in the last turn".into());
-        }
-        for a in &self.trace {
-            self.log.push(format!(
-                "· turn {} step {} [{}] {}",
-                a.turn,
-                a.step,
-                clean(&a.id).replace('\n', " "),
-                detail(a)
-            ));
-        }
+    pub(super) fn trace_lines(&self) -> impl Iterator<Item = String> + '_ {
+        self.trace
+            .iter()
+            .map(|a| {
+                format!(
+                    "· turn {} step {} [{}] {}",
+                    a.turn,
+                    a.step,
+                    clean(&a.id).replace('\n', " "),
+                    detail(a)
+                )
+            })
+            .chain(
+                self.trace
+                    .is_empty()
+                    .then(|| "No tool activity in the last turn".to_owned()),
+            )
     }
 }
 
@@ -118,6 +129,35 @@ mod tests {
     }
 
     #[test]
+    fn trace_is_transient() {
+        let mut app = App::default();
+        app.activity(sample(1, Succeeded));
+        app.flush_activity();
+        let mut screen = crate::Screen::default();
+        let draw = |app: &mut App, screen: &mut crate::Screen| {
+            let mut out = vec![];
+            crate::render(screen, app, crate::Style::default(), (90, 24), &mut out).unwrap();
+            String::from_utf8(out).unwrap()
+        };
+        draw(&mut app, &mut screen);
+        let history = app.transcript.clone();
+        for i in 0..2 {
+            app.edit.insert("/trace");
+            app.submit();
+            assert_eq!(
+                draw(&mut app, &mut screen).matches("[id1]").count(),
+                usize::from(i == 0)
+            );
+            assert_eq!(app.transcript, history);
+        }
+        screen.reflow = true;
+        assert_eq!(draw(&mut app, &mut screen).matches("[id1]").count(), 1);
+        app.edit.insert("/history");
+        app.submit();
+        assert!(!draw(&mut app, &mut screen).contains("[id1]"));
+        assert_eq!(app.transcript, history);
+    }
+    #[test]
     fn mixed_calls_keep_order_and_ranges() {
         let mut app = App::default();
         for i in 1..=20 {
@@ -129,12 +169,12 @@ mod tests {
         assert!(app.log[0].contains("8 successful · 4 reads · 4 listings"));
         assert!(app.log[1].contains("demo.rs · start=9 limit=1 — missing"));
         assert!(app.log[2].contains("11 successful"));
-        app.show_trace();
+        let lines: Vec<_> = app.trace_lines().collect();
         for i in 1..=20 {
-            assert!(app.log[i + 2].contains(&format!("[id{i}]")));
+            assert!(lines[i - 1].contains(&format!("[id{i}]")));
         }
-        assert!(app.log[3].contains("start=1 "));
-        assert!(app.log[5].contains("start=3 "));
+        assert!(lines[0].contains("start=1 "));
+        assert!(lines[2].contains("start=3 "));
     }
     #[test]
     fn interrupted_batch_is_committed_once() {

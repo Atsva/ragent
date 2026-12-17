@@ -39,6 +39,7 @@ struct App {
     partial: String,
     trace: Vec<ragent_core::chat::Activity>,
     committed: usize,
+    show_trace: bool,
     usage: String,
     edit: Editor,
     state: State,
@@ -221,6 +222,7 @@ impl App {
         let s = std::mem::take(&mut self.edit).text;
         self.index = self.history.len();
         self.draft.clear();
+        self.show_trace = s.trim() == "/trace";
         match s.trim() {
             "/exit" => return true,
             "/help" => self.log.push(HELP.into()),
@@ -232,7 +234,7 @@ impl App {
                     format!("Available tools · {}", names.join(", "))
                 });
             }
-            "/trace" => self.show_trace(),
+            "/trace" => {}
             "/history" => {
                 self.clear = true;
                 self.transcript.append(&mut self.log);
@@ -341,6 +343,7 @@ struct Screen {
     stream: markdown::Stream,
     row: u16,
     reflow: bool,
+    trace_drawn: bool,
 }
 
 impl Screen {
@@ -607,6 +610,7 @@ fn render(
     }
 
     queue!(out, terminal::BeginSynchronizedUpdate, cursor::Hide)?;
+    let draw_trace = a.show_trace && (!t.trace_drawn || a.clear);
     if a.clear || t.reflow {
         queue!(
             out,
@@ -618,12 +622,24 @@ fn render(
             a.visible_from = a.transcript.len();
             a.clear = false;
         } else {
+            // Reflow only the visible tail. Reprinting the full trace here
+            // would append it to terminal scrollback on every resize.
+            let trace;
+            let live = if a.show_trace && t.trace_drawn {
+                trace = a
+                    .trace_lines()
+                    .map(|s| Line::styled(s, dim))
+                    .collect::<Vec<_>>();
+                trace.as_slice()
+            } else {
+                completed
+                    .as_ref()
+                    .map_or(&t.stream.lines[..printed], |s| s.lines.as_slice())
+            };
             repaint_tail(
                 out,
                 &a.transcript[a.visible_from..],
-                completed
-                    .as_ref()
-                    .map_or(&t.stream.lines[..printed], |s| s.lines.as_slice()),
+                live,
                 width,
                 screen_rows - lines.len(),
                 mint,
@@ -655,6 +671,12 @@ fn render(
         }
         a.transcript.push(msg);
     }
+    if draw_trace {
+        for line in a.trace_lines() {
+            write_line(out, &Line::styled(line, dim))?;
+        }
+    }
+    t.trace_drawn = a.show_trace;
     if t.stream.lines.len() > printed {
         if printed == 0 {
             write!(out, "\r\n")?;

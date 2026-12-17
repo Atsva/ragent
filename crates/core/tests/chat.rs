@@ -444,3 +444,43 @@ fn cancel_backpressured_batch_recovers_all_ids_once() {
     assert_eq!(statuses[15], CallStatus::NotStarted);
     assert!(chat.poll().is_none());
 }
+
+#[cfg(unix)]
+#[test]
+fn cancel_recovers_rejection_reasons() {
+    use ragent_core::agent::CallStatus;
+    use serde_json::json;
+    let calls:Vec<_>=(0..16).map(|i|json!({"index":i,"id":format!("call{i}"),"function":{"name":"unknown","arguments":"{}"}})).collect();
+    let data = json!({"choices":[{"delta":{"tool_calls":calls},"finish_reason":"tool_calls"}]});
+    let dir = tempfile::tempdir().unwrap();
+    let (mut chat, server) = fixture(vec![format!("data: {data}\n\ndata: [DONE]\n\n")], |p| {
+        Chat::read_only(p, dir.path()).unwrap()
+    });
+    chat.start("batch".into());
+    server.join().unwrap();
+    thread::sleep(Duration::from_millis(50));
+    assert!(chat.cancel());
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut count = 0;
+    loop {
+        assert!(Instant::now() < deadline);
+        match chat.poll() {
+            Some(Update::Activity(a)) => {
+                assert_eq!(a.id, format!("call{count}"));
+                match a.status {
+                    CallStatus::Rejected => {
+                        assert_eq!(a.error.as_deref(), Some("unknown tool"), "{}", a.id)
+                    }
+                    CallStatus::NotStarted => assert!(a.error.is_none()),
+                    _ => panic!("unexpected status"),
+                }
+                count += 1;
+            }
+            Some(Update::Cancelled) => break,
+            None => thread::yield_now(),
+            _ => panic!("unexpected update"),
+        }
+    }
+    assert_eq!(count, 16);
+    assert!(chat.poll().is_none());
+}

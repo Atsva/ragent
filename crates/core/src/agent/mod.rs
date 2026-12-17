@@ -166,26 +166,12 @@ impl<P: Provider, A: PermissionPolicy> AgentRuntime<P, A> {
         &self,
         turn: u64,
         delivered: &std::collections::HashSet<(usize, String)>,
-    ) -> Vec<(CallRecord, Call)> {
+    ) -> Vec<(CallRecord, Call, Option<String>)> {
         let session = self.session.lock().unwrap();
         let Some(record) = session.records.last().filter(|r| r.turn == turn) else {
             return vec![];
         };
-        let calls = record
-            .messages
-            .iter()
-            .filter_map(|m| match m {
-                Message::Assistant { calls, .. } => Some(calls.iter()),
-                _ => None,
-            })
-            .flatten();
-        record
-            .calls
-            .iter()
-            .zip(calls)
-            .filter(|(r, _)| !delivered.contains(&(r.step, r.id.clone())))
-            .map(|(r, c)| (r.clone(), c.clone()))
-            .collect()
+        record.undelivered(delivered)
     }
     pub fn phase(&self) -> Phase {
         self.session.lock().unwrap().phase
@@ -404,5 +390,89 @@ impl<P: Provider, A: PermissionPolicy> TurnRunner<P, A> {
             }
         }
         Ok(Outcome::Limit)
+    }
+}
+
+impl Record {
+    fn undelivered(
+        &self,
+        delivered: &std::collections::HashSet<(usize, String)>,
+    ) -> Vec<(CallRecord, Call, Option<String>)> {
+        // A step has one assistant message followed by its tool results. The
+        // result may be recorded even when cancellation interrupted delivery.
+        let mut messages = self.messages.iter().peekable();
+        let mut records = self.calls.iter();
+        let mut missing = Vec::new();
+        while let Some(message) = messages.next() {
+            let Message::Assistant { calls, .. } = message else {
+                continue;
+            };
+            for call in calls {
+                let Some(fact) = records.next() else {
+                    return missing;
+                };
+                debug_assert_eq!(fact.id, call.id);
+                let error = match messages.peek() {
+                    Some(Message::Tool { id, result }) if id == &call.id => {
+                        let error = result.as_ref().err();
+                        messages.next();
+                        error
+                    }
+                    _ => None,
+                };
+                if !delivered.contains(&(fact.step, fact.id.clone())) {
+                    let cause = match fact.status {
+                        CallStatus::Failed | CallStatus::Rejected => error.cloned(),
+                        _ => None,
+                    };
+                    missing.push((fact.clone(), call.clone(), cause));
+                }
+            }
+        }
+        missing
+    }
+}
+
+#[cfg(test)]
+mod recovery_tests {
+    use super::*;
+    #[test]
+    fn errors_stay_with_their_step_when_ids_repeat() {
+        let mut record = Record {
+            turn: 1,
+            messages: vec![],
+            calls: vec![],
+            outcome: Outcome::Cancelled,
+        };
+        for (i, status) in [
+            CallStatus::Rejected,
+            CallStatus::Failed,
+            CallStatus::NotStarted,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let call = Call {
+                id: "same".into(),
+                ..Default::default()
+            };
+            record.calls.push(CallRecord {
+                step: i + 1,
+                id: call.id.clone(),
+                status,
+            });
+            record.messages.push(Message::Assistant {
+                text: String::new(),
+                calls: vec![call],
+            });
+            record.messages.push(Message::Tool {
+                id: "same".into(),
+                result: Err(["invalid arguments", "cannot open", "cancelled"][i].into()),
+            });
+        }
+        let missing = record.undelivered(&[(1, "same".into())].into());
+        assert_eq!(missing.len(), 2);
+        assert_eq!(missing[0].2.as_deref(), Some("cannot open"));
+        assert!(missing[1].2.is_none());
     }
 }

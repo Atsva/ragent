@@ -60,7 +60,20 @@ impl Activity {
         error: Option<String>,
     ) -> Self {
         let args: Value = serde_json::from_str(&call.arguments).unwrap_or_default();
-        let read = call.name == "read_file";
+        let range = |key: &str, default: i64| {
+            if call.name != "read_file" {
+                return None;
+            }
+            match args.as_object()?.get(key) {
+                Some(value) => value.as_i64(),
+                None if matches!(status, CallStatus::Succeeded | CallStatus::Failed) => {
+                    Some(default)
+                }
+                None => None,
+            }
+        };
+        let start_line = range("start_line", 1);
+        let limit = range("limit", 120);
         let path = args["path"]
             .as_str()
             .unwrap_or(if call.name == "list_dir" { "." } else { "?" })
@@ -71,8 +84,8 @@ impl Activity {
             id: call.id,
             name: call.name,
             path,
-            start_line: read.then(|| args["start_line"].as_i64().unwrap_or(1)),
-            limit: read.then(|| args["limit"].as_i64().unwrap_or(120)),
+            start_line,
+            limit,
             status,
             error,
         }
@@ -474,13 +487,15 @@ impl Chat {
                 Event::Finished(outcome) => {
                     self.active = None;
                     self.calls.clear();
-                    for (record, call) in self.agent.remaining_calls(update.turn, &self.delivered) {
+                    for (record, call, error) in
+                        self.agent.remaining_calls(update.turn, &self.delivered)
+                    {
                         self.tail.push_back(Update::Activity(Activity::new(
                             update.turn,
                             record.step,
                             call,
                             record.status,
-                            None,
+                            error,
                         )));
                     }
                     self.tail.push_back(match outcome {
@@ -499,5 +514,38 @@ impl Chat {
                 _ => {}
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod activity_tests {
+    use super::*;
+    #[test]
+    fn invalid_ranges_do_not_fabricate_defaults() {
+        let activity = |args: &str, status| {
+            Activity::new(
+                1,
+                1,
+                agent::Call {
+                    name: "read_file".into(),
+                    arguments: args.into(),
+                    ..Default::default()
+                },
+                status,
+                None,
+            )
+        };
+        for status in [CallStatus::Rejected, CallStatus::NotStarted] {
+            for args in [
+                r#"{"path":"README.md","start_line":"6","limit":"5"}"#,
+                r#"{"start_line":null,"limit":false}"#,
+                "bad",
+            ] {
+                let a = activity(args, status);
+                assert_eq!((a.start_line, a.limit), (None, None));
+            }
+        }
+        let a = activity(r#"{"path":"a"}"#, CallStatus::Succeeded);
+        assert_eq!((a.start_line, a.limit), (Some(1), Some(120)));
     }
 }

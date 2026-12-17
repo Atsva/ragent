@@ -22,7 +22,7 @@ use std::{
 };
 
 const UNKNOWN_COMMAND: &str = "Unknown command · /help";
-const HELP: &str = "Enter send · Ctrl+J newline · Esc stop · Ctrl+D exit\n↑↓ history · Ctrl+R search · Tab complete · @ files\nCtrl+A/E home/end · Ctrl+U/K erase · Ctrl+W delete word\n/tools available tools · /trace last turn";
+const HELP: &str = "Enter send · Ctrl+J newline · Esc stop · Ctrl+D exit\n↑↓ history · Ctrl+R search · Tab complete · @ files\nCtrl+A/E home/end · Ctrl+U/K erase · Ctrl+W delete word\n/tools available tools · /trace last turn · /usage tokens";
 fn clean(s: &str) -> String {
     s.replace("\r\n", "\n")
         .replace('\r', "\n")
@@ -32,6 +32,12 @@ fn clean(s: &str) -> String {
         .collect()
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Diagnostic {
+    Trace,
+    Usage,
+}
+
 #[derive(Default)]
 struct App {
     chat: Option<Chat>,
@@ -39,7 +45,7 @@ struct App {
     partial: String,
     trace: Vec<ragent_core::chat::Activity>,
     committed: usize,
-    show_trace: bool,
+    diagnostic: Option<Diagnostic>,
     usage: String,
     edit: Editor,
     state: State,
@@ -70,7 +76,7 @@ impl App {
                 .collect()
         } else if s.starts_with('/') {
             [
-                "/help", "/new", "/history", "/clear", "/exit", "/tools", "/trace",
+                "/help", "/new", "/history", "/clear", "/exit", "/tools", "/trace", "/usage",
             ]
             .into_iter()
             .filter(|c| c.starts_with(s))
@@ -222,7 +228,11 @@ impl App {
         let s = std::mem::take(&mut self.edit).text;
         self.index = self.history.len();
         self.draft.clear();
-        self.show_trace = s.trim() == "/trace";
+        self.diagnostic = match s.trim() {
+            "/trace" => Some(Diagnostic::Trace),
+            "/usage" => Some(Diagnostic::Usage),
+            _ => None,
+        };
         match s.trim() {
             "/exit" => return true,
             "/help" => self.log.push(HELP.into()),
@@ -234,7 +244,7 @@ impl App {
                     format!("Available tools · {}", names.join(", "))
                 });
             }
-            "/trace" => {}
+            "/trace" | "/usage" => {}
             "/history" => {
                 self.clear = true;
                 self.transcript.append(&mut self.log);
@@ -343,7 +353,7 @@ struct Screen {
     stream: markdown::Stream,
     row: u16,
     reflow: bool,
-    trace_drawn: bool,
+    drawn: Option<Diagnostic>,
 }
 
 impl Screen {
@@ -610,7 +620,7 @@ fn render(
     }
 
     queue!(out, terminal::BeginSynchronizedUpdate, cursor::Hide)?;
-    let draw_trace = a.show_trace && (!t.trace_drawn || a.clear);
+    let draw_diagnostic = a.diagnostic.is_some() && (t.drawn != a.diagnostic || a.clear);
     if a.clear || t.reflow {
         queue!(
             out,
@@ -625,9 +635,9 @@ fn render(
             // Reflow only the visible tail. Reprinting the full trace here
             // would append it to terminal scrollback on every resize.
             let trace;
-            let live = if a.show_trace && t.trace_drawn {
+            let live = if a.diagnostic.is_some() && t.drawn == a.diagnostic {
                 trace = a
-                    .trace_lines()
+                    .diagnostic_lines()
                     .map(|s| Line::styled(s, dim))
                     .collect::<Vec<_>>();
                 trace.as_slice()
@@ -671,12 +681,12 @@ fn render(
         }
         a.transcript.push(msg);
     }
-    if draw_trace {
-        for line in a.trace_lines() {
+    if draw_diagnostic {
+        for line in a.diagnostic_lines() {
             write_line(out, &Line::styled(line, dim))?;
         }
     }
-    t.trace_drawn = a.show_trace;
+    t.drawn = a.diagnostic;
     if t.stream.lines.len() > printed {
         if printed == 0 {
             write!(out, "\r\n")?;

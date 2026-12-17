@@ -184,9 +184,9 @@ impl Tool for ReadFile {
                 return Err("binary or oversized file".into());
             }
             let start = a.start_line as usize;
-            let limit = a.limit.min(200) as usize;
+            let limit = a.limit.min(crate::READ_LIMIT) as usize;
             let mut output = String::new();
-            if a.limit > 200 {
+            if a.limit > crate::READ_LIMIT {
                 output.push_str(&format!("[limit={} capped at 200 lines]\n", a.limit));
             }
             for (offset, line) in text.lines().skip(start - 1).take(limit + 1).enumerate() {

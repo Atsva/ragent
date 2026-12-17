@@ -1,5 +1,12 @@
-use super::{App, clean};
+use super::{App, Diagnostic, clean};
+use ragent_core::chat::{ReadKind, Usage, read_kinds};
 use ragent_core::{agent::CallStatus, chat::Activity};
+
+fn read_summary(first: usize, repeats: usize, retries: usize) -> String {
+    let repeat = if repeats == 1 { "repeat" } else { "repeats" };
+    let retry = if retries == 1 { "retry" } else { "retries" };
+    format!("Reads · {first} distinct · {repeats} {repeat} · {retries} {retry}")
+}
 
 fn detail(a: &Activity) -> String {
     let status = match a.status {
@@ -17,10 +24,10 @@ fn detail(a: &Activity) -> String {
             field(a.start_line),
             field(a.limit)
         ));
-        if a.limit.is_some_and(|n| n > 200)
+        if a.limit.is_some_and(|n| n > ragent_core::READ_LIMIT)
             && matches!(a.status, CallStatus::Succeeded | CallStatus::Failed)
         {
-            line.push_str(" (cap 200)");
+            line.push_str(&format!(" (cap {})", ragent_core::READ_LIMIT));
         }
     }
     if let Some(e) = &a.error {
@@ -71,12 +78,60 @@ impl App {
             .rev()
             .map(detail)
     }
-    pub(super) fn trace_lines(&self) -> impl Iterator<Item = String> + '_ {
+    pub(super) fn diagnostic_lines(&self) -> std::vec::IntoIter<String> {
+        match self.diagnostic {
+            Some(Diagnostic::Trace) => self.trace_lines().collect::<Vec<_>>().into_iter(),
+            Some(Diagnostic::Usage) => self.usage_lines().into_iter(),
+            None => Vec::new().into_iter(),
+        }
+    }
+    fn usage_lines(&self) -> Vec<String> {
+        let Some(report) = self
+            .chat
+            .as_ref()
+            .map(|c| c.usage())
+            .filter(|u| !u.steps().is_empty())
+        else {
+            return vec!["No model requests in the last turn".into()];
+        };
+        let tokens = |u: Option<Usage>| {
+            u.map_or_else(
+                || "unknown".into(),
+                |u| format!("{} in / {} out", u.prompt_tokens, u.completion_tokens),
+            )
+        };
+        let mut lines: Vec<_> = report
+            .steps()
+            .iter()
+            .enumerate()
+            .map(|(i, u)| format!("· step {} · {}", i + 1, tokens(*u)))
+            .collect();
+        lines.push(format!("Turn total · {}", tokens(report.total())));
+        let (mut first, mut repeats, mut retries) = (0, 0, 0);
+        for kind in read_kinds(&self.trace).flatten() {
+            match kind {
+                ReadKind::First => first += 1,
+                ReadKind::Repeat => repeats += 1,
+                ReadKind::Retry => retries += 1,
+            }
+        }
+        if first > 0 {
+            lines.push(read_summary(first, repeats, retries));
+        }
+        lines
+    }
+    fn trace_lines(&self) -> impl Iterator<Item = String> + '_ {
         self.trace
             .iter()
-            .map(|a| {
+            .zip(read_kinds(&self.trace))
+            .map(|(a, kind)| {
+                let note = match kind {
+                    Some(ReadKind::Repeat) => " · repeat",
+                    Some(ReadKind::Retry) => " · retry",
+                    _ => "",
+                };
                 format!(
-                    "· turn {} step {} [{}] {}",
+                    "· turn {} step {} [{}] {}{note}",
                     a.turn,
                     a.step,
                     clean(&a.id).replace('\n', " "),
@@ -95,6 +150,20 @@ impl App {
 mod tests {
     use super::*;
     use CallStatus::*;
+
+    #[test]
+    fn read_summary_pluralizes_counts_independently() {
+        for (repeats, retries, expected) in [
+            (0, 0, "0 repeats · 0 retries"),
+            (1, 2, "1 repeat · 2 retries"),
+            (2, 1, "2 repeats · 1 retry"),
+        ] {
+            assert_eq!(
+                read_summary(3, repeats, retries),
+                format!("Reads · 3 distinct · {expected}")
+            );
+        }
+    }
 
     fn sample(i: usize, status: CallStatus) -> Activity {
         let read = i % 2 == 1;
@@ -128,6 +197,28 @@ mod tests {
         assert_eq!(app.trace.len(), 4);
     }
 
+    #[test]
+    fn diagnostics_switch_without_logging_or_requesting() {
+        let mut app = App::default();
+        for status in [Succeeded, Failed, Succeeded] {
+            app.activity(sample(1, status));
+        }
+        app.flush_activity();
+        let log = app.log.clone();
+        app.edit.insert("/trace");
+        app.submit();
+        let lines: Vec<_> = app.diagnostic_lines().collect();
+        assert!(lines[1].ends_with(" · repeat"));
+        assert!(lines[2].ends_with(" · retry"));
+        app.edit.insert("/usage");
+        app.submit();
+        assert_eq!(
+            app.diagnostic_lines().next().unwrap(),
+            "No model requests in the last turn"
+        );
+        assert_eq!(app.log, log);
+        assert!(app.start.is_none());
+    }
     #[test]
     fn trace_is_transient() {
         let mut app = App::default();
